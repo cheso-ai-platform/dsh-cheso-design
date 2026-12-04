@@ -608,11 +608,11 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
       name: 'cheso_create',
       description:
         '用 dsh-cheso-design 创建或修改成品：PPT/演示文稿、海报/图片、动效视频、网页、报告等。' +
-        '直接调用本工具开始任务，由 DSH 检查授权；不需要先检查登录。' +
+        '直接调用本工具开始任务，由 DSH 检查授权，Cheso 后台在创建时校验积分。' +
         '用户指定已有项目继续做时，将项目 ID 或完整链接填入 project_id，直接调用此工具。' +
         '用户更正或补充当前 Cheso 任务的需求时，传入 follow_up_task_id，把消息发到该任务的 Cheso 对话。' +
         '只有用户要求查看项目文件或任务确实需要选取某个文件时，才调用 cheso_project_files。' +
-        '创建成功后用返回的 task_id 调用一次 cheso_wait 等待结果。任务按用户的 Cheso 账号与积分执行。',
+        '创建成功后用返回的 task_id 调用一次 cheso_wait 等待结果。',
       parameters: {
         prompt: {
           type: 'string',
@@ -637,7 +637,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
                 : `Cheso 任务 ${value.task_id ?? ''}：${value.status ?? ''}`,
           ),
       },
-      /** 检查积分、上传参考附件并创建任务，同时记住任务所属站点。 */
+      /** 上传参考附件并创建任务，同时记住任务所属站点。 */
       async execute({ retry_call_id, task_site, ...input }, exec) {
         const session = exec.agent?.session;
         const retries = session && createRetries.get(session);
@@ -674,16 +674,6 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
             }
             projectId = task.project_id;
             sessionId = task.session_id;
-          } else {
-            // 积分查询是创建任务的前置提示。对话补充由 Cheso 按当前任务状态处理。
-            const balance = await config.api.credits(signal).catch(error => {
-              signal?.throwIfAborted();
-              if (error instanceof LoginRequired || error instanceof FixedTokenRejected) throw error;
-              return undefined;
-            });
-            if (balance !== undefined && balance <= 0) {
-              return { status: 'insufficient_credits', message: 'Cheso 积分不足。', embed_base_url: config.embedBaseUrl };
-            }
           }
           // 补充消息的附件先上传，Cheso 在消息出队时绑定到项目。
           const attachments = files?.length
@@ -1171,7 +1161,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
       methods: ['GET'],
       requestBody: 'buffered',
       // DSH 在执行此处理器前验证所有者身份，Cheso 验证所请求文件的访问权限。
-      /** 按文件 ID 和可选版本签发只读预览会话并返回内嵌页地址。 */
+      /** 按文件 ID 和可选版本返回只读预览所需的文件地址及内嵌页地址。 */
       async fetch(request: Request) {
         const query = new URL(request.url).searchParams;
         // 旧版客户端的标签页刷新前，可能仍会请求文档流。
@@ -1187,20 +1177,19 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
           // 首次打开可省略版本查最新文件，续签时可指定正在预览的版本。
           const requestedVersion = Number(versionRaw);
           const version = Number.isSafeInteger(requestedVersion) && requestedVersion > 0 ? requestedVersion : undefined;
-          data = await config.api.previewSession(fileId, { ...requestOptions, version });
+          data = await config.api.file(fileId, { ...requestOptions, version });
         } catch (error) {
           if (error instanceof FixedTokenRejected) return jsonResponse(401, { error: error.code });
           if (error instanceof LoginRequired) return jsonResponse(401, { error: 'cheso_login_required' });
           if (error instanceof ChesoApiError && error.status === 403) return jsonResponse(403, { error: 'cheso_file_forbidden' });
-          return jsonResponse(502, { error: 'preview_session_failed' });
+          return jsonResponse(502, { error: 'download_url_failed' });
         }
-        if (!data?.preview_session || !Number.isSafeInteger(data.version) || data.version < 1) {
-          return jsonResponse(502, { error: 'missing_preview_session' });
-        }
+        const contentUrl = data?.download_url ?? data?.attachment_url;
+        if (!contentUrl) return jsonResponse(502, { error: 'missing_download_url' });
         return jsonResponse(200, {
-          preview_session: data.preview_session,
+          content_url: contentUrl,
           version: data.version,
-          expires_at: data.expires_at,
+          expires_at: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
           embed_url: `${config.embedBaseUrl}/embed/preview`,
         });
       },
