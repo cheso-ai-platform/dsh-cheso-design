@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-用一句对话让 Cheso 做出成品——PPT、幻灯片、演示文稿、海报、图片或动效视频——然后直接在右侧栏打开，不用离开会话。
+用 Cheso 创意平台，把灵感、文件和研究资料变成 PPT、图片、海报、视频、动效
 
 本仓库是 DeepSeek Harness 插件 `dsh-cheso-design` 的公开主页，npm 包为 [`dsh-cheso-design`](https://www.npmjs.com/package/dsh-cheso-design)。
 
