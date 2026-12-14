@@ -24,7 +24,7 @@
 
 ## 环境要求
 
-- DeepSeek Harness `>=0.2.1-rc.1 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`，使用 Web profile。
+- DeepSeek Harness `>=0.2.1-rc.1`，使用 Web profile。
 - [cheso.ai](https://cheso.ai) 上的 Cheso 账号。
 
 ## 安装
