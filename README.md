@@ -24,7 +24,7 @@ This repository is the public home of the `dsh-cheso-design` plugin for [DeepSee
 
 ## Requirements
 
-- DeepSeek Harness `>=0.2.1-rc.1 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0-0` with the Web profile.
+- DeepSeek Harness `>=0.2.1-rc.1 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0` with the Web profile.
 - A Cheso account on [cheso.ai](https://cheso.ai).
 
 ## Install
