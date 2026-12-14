@@ -2,7 +2,7 @@
 
 [中文](README.zh.md) | English
 
-Turn your ideas, files, and research into presentations (PPT), images, posters, videos and motion with Cheso.
+Turn your ideas, files, and research into presentations (PPT), images, posters, videos, and motion graphics with Cheso.
 
 This repository is the public home of the `dsh-cheso-design` plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The npm package is [`dsh-cheso-design`](https://www.npmjs.com/package/dsh-cheso-design).
 
