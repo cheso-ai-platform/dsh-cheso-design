@@ -1,7 +1,7 @@
 {
   "name": "dsh-cheso-design",
   "version": "0.1.9",
-  "description": "Turn your ideas, files, and research into presentations (PPT), images, posters, videos and motion with Cheso",
+  "description": "Turn your ideas, files, and research into presentations (PPT), images, posters, videos, and motion graphics with Cheso.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
