@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-用 Cheso 创意平台，把灵感、文件和研究资料变成 PPT、图片、海报、视频、动效
+使用腾讯Cheso创意平台，让每一个灵感都能轻松化为PPT、图片、海报、视频与动效等创意作品——从智能生成到团队协作，一站式搞定
 
 本仓库是 DeepSeek Harness 插件 `dsh-cheso-design` 的公开主页，npm 包为 [`dsh-cheso-design`](https://www.npmjs.com/package/dsh-cheso-design)。
 
