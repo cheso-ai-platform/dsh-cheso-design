@@ -13,6 +13,7 @@ import { ChesoApi, ChesoApiError, FixedTokenRejected, chesoId, type ChesoFile } 
 import { CHESO_CALLBACK_PATH, ChesoAuthorization, LoginAttemptError, LoginRequired, type CredentialStore } from './auth';
 import { isEmbedFormat } from './embed-format';
 import { uploadAttachments, userAttachmentBlocks } from './files';
+import { chatLoginEntry, oauthClientName, parseLoginEntry, type LoginEntry } from './login-entry';
 import { askWhileQuestionIsOpen, hasDuplicateQuestions, replyToTask, stopTask, waitForTask, type QuestionPreview, type QuestionReceipt } from './tasks';
 import { CHESO_SITE_OPTIONS, CHESO_SITES, projectSite, type ChesoSite, type SiteOptions } from './sites';
 
@@ -134,16 +135,6 @@ function resolveSiteConfig({ site: _site, ...config }: PluginConfig, site: Cheso
   };
 }
 
-/** 将缺少授权转换为登录卡数据，为项目并发冲突提供可读提示，其余错误直接抛出。 */
-function toolFailure(error: unknown, config: ChesoConfig, taskId?: string) {
-  const common = { ...(taskId ? { task_id: taskId } : {}), embed_base_url: config.embedBaseUrl };
-  if (error instanceof LoginRequired) return { ...common, status: 'login_required', message: error.message, base_url: config.baseUrl };
-  if (error instanceof ChesoApiError && error.code === 2614) {
-    throw new Error('该项目已有任务在运行，请等待任务完成后再试。');
-  }
-  throw error;
-}
-
 /** 工具输出模式都设置了 `additionalProperties: false`。显式传入 `undefined` 会导致
  *  无损 JSON 校验失败，工具结果会被判定为无效输出，因此返回前先去掉值为 `undefined` 的字段。 */
 function definedOnly<T extends Record<string, unknown>>(value: T): Partial<T> {
@@ -205,6 +196,7 @@ const artifactCardSchema = {
     },
     embed_base_url: { type: 'string' },
     base_url: { type: 'string' },
+    entry: { type: 'string' },
     retry_call_id: { type: 'string' },
     previous_task_id: { type: 'string' },
     message: { type: 'string' },
@@ -359,11 +351,12 @@ function historicalTask(taskId: string, agent: ToolDispatchExecution['agent']) {
   return routes;
 }
 
-/** 浏览器授权后，继续检查对话中最近一张登录卡对应的站点。 */
-function historicalLoginSite(agent: ToolDispatchExecution['agent']): string | undefined {
-  for (const { status, base_url } of historicalCards(agent)) {
-    if ((status === 'login_pending' || status === 'login_required') && typeof base_url === 'string' && base_url) {
-      return base_url;
+/** 浏览器授权后，继续检查对话中最近一张匹配登录卡的站点和入口。 */
+function historicalLogin(agent: ToolDispatchExecution['agent'], site?: string) {
+  for (const { status, base_url, entry } of historicalCards(agent)) {
+    if ((status === 'login_pending' || status === 'login_required') && typeof base_url === 'string'
+        && base_url && (site === undefined || site === base_url)) {
+      return { site: base_url, entry: parseLoginEntry(entry) };
     }
   }
 }
@@ -419,6 +412,22 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
   const configForSite = (baseUrl: unknown) => baseUrl === undefined
     ? currentConfig() : previewConfigs.find(config => config.baseUrl === baseUrl);
   const unknownSite = '该站点已不在插件配置中。请检查站点设置并重新发起请求。';
+  const currentLoginEntry = () => chatLoginEntry(ctx.get('pluginManager'));
+
+  /** 将缺少授权转换为登录卡数据，为项目并发冲突提供可读提示，其余错误直接抛出。 */
+  async function toolFailure(error: unknown, config: ChesoConfig, taskId?: string) {
+    if (error instanceof LoginRequired) {
+      return {
+        ...(taskId ? { task_id: taskId } : {}), embed_base_url: config.embedBaseUrl,
+        status: 'login_required', message: error.message, base_url: config.baseUrl, entry: await currentLoginEntry(),
+      };
+    }
+    if (error instanceof ChesoApiError && error.code === 2614) {
+      throw new Error('该项目已有任务在运行，请等待任务完成后再试。');
+    }
+    throw error;
+  }
+
   const createRetries = new WeakMap<object, Map<string, CreateRetry>>();
   type TaskRoute = {
     config: ChesoConfig;
@@ -496,18 +505,22 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
     }
   };
   /** 根据 DSH 对外地址选择浏览器授权或设备码授权，并返回当前挑战。 */
-  const login = async (config: ChesoConfig, signal: AbortSignal) => {
+  const login = async (config: ChesoConfig, signal: AbortSignal, entry?: LoginEntry, resumeOnly = false) => {
     if (config.api.usesFixedToken) {
       await config.api.whoami(signal);
       return { status: 'signed_in', base_url: config.baseUrl };
     }
     const redirectUri = loginCallback()?.href;
-    return { status: 'login_pending', base_url: config.baseUrl, ...await config.api.auth.start(signal, redirectUri) };
+    const clientName = entry === undefined ? undefined : oauthClientName(entry);
+    const challenge = await config.api.auth.start(signal, redirectUri, { clientName, resumeOnly });
+    return challenge ? { status: 'login_pending', base_url: config.baseUrl, ...challenge, ...(entry ? { entry } : {}) }
+      : { status: 'login_required', base_url: config.baseUrl };
   };
   /** 短暂检查站点授权，将结果归纳为已登录、等待中或需要登录。 */
-  const checkLogin = async (config: ChesoConfig, signal: AbortSignal) => {
+  const checkLogin = async (config: ChesoConfig, signal: AbortSignal, entry?: LoginEntry) => {
     try {
-      if (!config.api.usesFixedToken && !await config.api.auth.wait(4000, signal)) {
+      const clientName = entry === undefined ? undefined : oauthClientName(entry);
+      if (!config.api.usesFixedToken && !await config.api.auth.wait(4000, signal, clientName)) {
         return { status: 'waiting', base_url: config.baseUrl };
       }
       await config.api.whoami(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
@@ -523,8 +536,9 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
       name: 'cheso:plugin-routing',
       order: promptCtx.systemPrompt.getSectionOrder('TOOLS_SDK'),
       text:
-        'For Cheso requests in DSH, use only the native dsh-cheso-design cheso_* tools. The catalog entry named cheso is a separate CLI workflow: do not load it or run Cheso shell commands, even if that skill was loaded earlier. The two integrations have separate sign-ins. ' +
+        'For Cheso requests in DSH, use the native cheso_* tools shared by Cheso Design and its creation entry bundles. The catalog entry named cheso is a separate CLI workflow: do not load it or run Cheso shell commands, even if that skill was loaded earlier. The two integrations have separate sign-ins. ' +
         'Start deliverable requests with cheso_create, without a login preflight. If a tool returns login_required, direct the user to its DSH login card. Use cheso_login for an explicit sign-in request, cheso_login_wait with the authorization card base_url after the user authorizes, and cheso_whoami when asked about the account. If the plugin does not support an action, direct the user to Cheso. ' +
+        'If cheso_whoami reports signed_in false and the user wants account information, call cheso_login. The active plugin bundles determine the login entry. ' +
         'After the user completes OAuth and asks to continue a blocked creation, call cheso_create with the retry_call_id from that creation result. It reuses the original request, attachments, and site; do not compose a new request. If a fixed API token was rejected, tell the user to update or remove it in their DSH configuration or startup environment. ' +
         'When creating or revising a deliverable in a named project, call cheso_create directly with project_id. ' +
         'Copy the user’s original task wording into cheso_create.prompt verbatim, including their priorities. ' +
@@ -728,7 +742,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
             sessionRetries.set(retryId, { request, baseUrl: config.baseUrl, attachmentBlocks });
             if (!retries) createRetries.set(session, sessionRetries);
             waitingForLogin = true;
-            return { ...toolFailure(error, config), retry_call_id: retryId };
+            return { ...await toolFailure(error, config), retry_call_id: retryId };
           }
           return toolFailure(error, config);
         } finally {
@@ -866,7 +880,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
               message: '已结束本次等待以处理用户插话。请先处理新消息。',
             }, config, receiptFields());
           }
-          return { ...toolFailure(error, config, current), ...receiptFields() };
+          return { ...await toolFailure(error, config, current), ...receiptFields() };
         } finally {
           offInbox?.();
           if (exec.callId) waitQuestionActivity.delete(exec.callId);
@@ -959,7 +973,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
   ctx.tools.register(
     defineTool({
       name: 'cheso_login',
-      description: '开始 dsh-cheso-design 登录并显示授权卡。拿到结果后结束当前回复，提示用户点击「去 Cheso 授权」，如有验证码则在授权页输入。等用户说已授权后，再检查登录或重试原请求。',
+      description: '发起 Cheso 登录并显示授权卡。拿到结果后结束当前回复，提示用户点击「去 Cheso 授权」，如有验证码则在授权页输入。等用户说已授权后，再检查登录或重试原请求。',
       parameters: {},
       output: {
         schema: {
@@ -968,6 +982,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
           properties: {
             status: { type: 'string' },
             base_url: { type: 'string' },
+            entry: { type: 'string' },
             verification_uri: { type: 'string' },
             user_code: { type: 'string' },
             expires_in: { type: 'number' },
@@ -980,7 +995,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
       },
       /** 为当前站点发起授权，生成对话登录卡所需的数据。 */
       async execute(_args, exec) {
-        return login(currentConfig(), exec.signal);
+        return login(currentConfig(), exec.signal, await currentLoginEntry());
       },
     }),
   );
@@ -991,6 +1006,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
       description: '用户确认已在浏览器授权后，短暂检查登录结果。若仍待授权，提示用户在授权卡中完成操作并结束回复。',
       parameters: {
         base_url: { type: 'string', description: '本次授权卡中的 base_url。省略时使用当前对话最近一张授权卡。' },
+        entry: { type: 'string', description: '本次授权卡中的完整插件包名。省略时从同一站点的最近一张授权卡恢复。' },
         timeout_sec: { type: 'number', description: '兼容旧调用；此工具只做短暂检查。' },
       },
       output: {
@@ -1005,10 +1021,13 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
         }],
       },
       /** 在登录卡所属站点确认授权。 */
-      async execute({ base_url }, exec) {
-        const config = configForSite(base_url ?? historicalLoginSite(exec.agent));
+      async execute({ base_url, entry }, exec) {
+        const selected = parseLoginEntry(entry);
+        if (entry !== undefined && !selected) throw new Error('无效的 Cheso 登录入口。');
+        const previous = historicalLogin(exec.agent, base_url);
+        const config = configForSite(base_url ?? previous?.site);
         if (!config) throw new Error(unknownSite);
-        return checkLogin(config, exec.signal);
+        return checkLogin(config, exec.signal, selected ?? previous?.entry);
       },
     }),
   );
@@ -1033,7 +1052,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
             type: 'text',
             text: value.signed_in
               ? `Cheso 已登录：${value.account || '当前账号'}${typeof value.credits === 'number' ? `，积分 ${value.credits}` : ''}`
-              : 'Cheso 未登录。在对话里说「使用 dsh-cheso-design 登录」可获取授权卡。',
+              : 'Cheso 未登录。可用 cheso_login 发起授权。',
           },
         ],
       },
@@ -1136,7 +1155,13 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
           return jsonResponse(415, { error: '请从 DSH 登录卡发起授权。' });
         }
         const data = await request.json().catch(() => null);
-        if (data?.action !== 'start' && data?.action !== 'check') return jsonResponse(400, { error: '无效的登录操作。' });
+        if (data?.action !== 'start' && data?.action !== 'resume' && data?.action !== 'check') {
+          return jsonResponse(400, { error: '无效的登录操作。' });
+        }
+        const entry = parseLoginEntry(data.entry);
+        if (data.entry !== undefined && !entry) {
+          return jsonResponse(400, { error: '无效的登录入口。' });
+        }
         // 历史登录卡仍操作卡片所属站点，即使用户已切换当前站点。
         const config = configForSite(data.site);
         if (!config) return jsonResponse(400, {
@@ -1144,7 +1169,11 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
           error: unknownSite,
         });
         try {
-          return jsonResponse(200, await (data.action === 'start' ? login : checkLogin)(config, request.signal));
+          const starting = data.action === 'start';
+          const selected = entry ?? (starting ? await currentLoginEntry() : undefined);
+          const result = data.action === 'check' ? await checkLogin(config, request.signal, selected)
+            : await login(config, request.signal, selected, !starting);
+          return jsonResponse(200, result);
         } catch (error) {
           if (error instanceof FixedTokenRejected) {
             return jsonResponse(401, { code: error.code, error: error.message });

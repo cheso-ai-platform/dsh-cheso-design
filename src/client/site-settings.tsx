@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useState, useSyncExternalStore } from 'r
 import { CHESO_SITES, type ChesoSite, type SiteOptions } from '../sites';
 import { ChesoAccountStatus } from './account';
 import type { TranslatedProps } from './i18n';
+import type { LoginEntry } from './login';
 
 interface SettingsSnapshot {
   status: 'loading' | 'ready' | 'unavailable';
@@ -23,7 +24,7 @@ async function loadSiteOptions(signal: AbortSignal): Promise<SiteOptions | null>
 }
 
 /** 订阅 DSH 配置表单，显示站点选择和所选站点的账号状态。 */
-export function ChesoSettings({ form, t }: TranslatedProps & { form: SettingsForm }) {
+export function ChesoSettings({ form, t, entry }: TranslatedProps & { form: SettingsForm; entry: LoginEntry }) {
   const subscribe = useCallback((listener: () => void) => form.subscribe(listener), [form]);
   const getSnapshot = useCallback(() => form.getSnapshot(), [form]);
   const state = useSyncExternalStore(subscribe, getSnapshot);
@@ -94,7 +95,7 @@ export function ChesoSettings({ form, t }: TranslatedProps & { form: SettingsFor
       {saving ? <p role="status" style={styles.hint}>{t('settingsSaving')}</p> : null}
       {failed ? <p role="alert" style={styles.hint}>{t('settingsFailed')}</p> : null}
       {state.status !== 'loading' ? (
-        <ChesoAccountStatus key={site} t={t} disabled={saving} showSite={!ready || (site === 'configured' && !configuredHost)} />
+        <ChesoAccountStatus key={site} t={t} entry={entry} disabled={saving} showSite={!ready || (site === 'configured' && !configuredHost)} />
       ) : null}
     </section>
   );

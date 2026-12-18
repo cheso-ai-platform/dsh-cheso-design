@@ -6,11 +6,12 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isEmbedFormat } from '../embed-format';
+import { isLoginEntry } from '../login-entry';
 import { projectSite } from '../sites';
 import type { QuestionReceipt } from '../tasks';
 import { FileIcon } from './file-icon';
 import { dictionaries, localeNamespace, type MessageKey, type MessageParams, type Translate, type TranslatedProps } from './i18n';
-import { authorizationUrl } from './login';
+import { authorizationUrl, type LoginEntry } from './login';
 import { QuestionPreviews, useQuestionActivity } from './question-previews';
 import { ChesoSettings, type SettingsForm } from './site-settings';
 
@@ -49,6 +50,7 @@ interface CardPayload {
   artifacts?: Artifact[];
   embed_base_url?: string;
   base_url?: string;
+  entry?: LoginEntry;
   verification_uri?: string;
   user_code?: string;
   expires_at?: number;
@@ -422,7 +424,7 @@ function LoginCard({ payload, t }: TranslatedProps & { payload: CardPayload }) {
       const response = await fetch('/api/cheso/login', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action, site: login.base_url }),
+        body: JSON.stringify({ action, site: login.base_url, entry: payload.entry }),
       });
       const result = await response.json().catch(() => null);
       if (!response.ok || !result) {
@@ -1145,17 +1147,39 @@ function ensureStyles(): () => void {
   return () => style.remove();
 }
 
+type BundleDetailAccountProps = {
+  subject: {
+    kind: 'bundle';
+    pkg: {
+      name: string;
+      installed: boolean;
+      rows: readonly { rowId: string; moduleName: string; enabled: boolean }[];
+    };
+  } | { kind: 'row' | 'item' };
+};
+
 /** 注册客户端的本地化、设置页、对话卡片和侧栏预览。 */
 export function apply(ctx: any): void {
   const t: Translate = ctx.locale.bind(localeNamespace);
   const settings: SettingsForm = ctx.configForms.get('cheso');
   ctx.effect(() => ctx.locale.register(localeNamespace, dictionaries), 'cheso: dictionaries');
   ctx.effect(() => ensureStyles(), 'cheso:styles');
-  ctx.slots.inject('plugins.bundle.config', () =>
-    ctx.slots.register({ name: 'plugins.bundle.config', key: 'dsh-cheso-design', locale: localeNamespace }, (props: TranslatedProps) => (
-      <ChesoSettings {...props} form={settings} />
-    )),
-  );
+  // 详情页插槽提供当前包名，账号面板由上方的配置插槽实际渲染。
+  ctx.slots.inject('plugins.bundle.config', () => ctx.slots.inject('plugins.detail.section', () =>
+    ctx.slots.register({ name: 'plugins.detail.section', id: 'cheso-account-config' }, ({ subject }: BundleDetailAccountProps) => {
+      const bundle = subject.kind === 'bundle' ? subject.pkg : undefined;
+      const entry = bundle?.installed && isLoginEntry(bundle.name)
+        && bundle.rows.some(row => row.rowId === 'cheso' && row.moduleName === 'dsh-cheso-design' && row.enabled)
+        ? bundle.name : undefined;
+      useEffect(() => {
+        if (entry === undefined) return;
+        return ctx.slots.register({ name: 'plugins.bundle.config', key: entry, locale: localeNamespace, priority: 10 }, (props: TranslatedProps) => (
+          <ChesoSettings {...props} form={settings} entry={entry} />
+        ));
+      }, [entry]);
+      return null;
+    }),
+  ));
 
   /** 按站点和文件 ID 打开或复用侧栏标签，并保存恢复标签所需的参数。 */
   const openPreview: ArtifactCardProps['openPreview'] = (artifact, payload) => {

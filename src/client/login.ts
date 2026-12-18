@@ -2,9 +2,12 @@
  * 浏览器侧共用的 Cheso OAuth 调用。
  *
  * 登录卡和插件详情页的账号区共用宿主端的 `/api/cheso/login` 接口。
- * `start` 取回或新建授权挑战，`check` 在短时间内等待登录结果。
+ * `start` 发起授权，`resume` 只取回现有挑战，`check` 在短时间内等待登录结果。
  */
 import type { MessageKey } from './i18n';
+import type { LoginEntry } from '../login-entry';
+
+export type { LoginEntry } from '../login-entry';
 
 export interface LoginChallenge {
   status?: string;
@@ -23,14 +26,15 @@ export class LoginRequestError extends Error {
 
 /** 调用宿主端的登录接口发起授权或检查状态，并保留失败时的错误码。 */
 export async function requestLogin(
-  action: 'start' | 'check',
+  action: 'start' | 'resume' | 'check',
+  entry: LoginEntry,
   site?: string,
   signal?: AbortSignal,
 ): Promise<LoginChallenge> {
   const response = await fetch('/api/cheso/login', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ action, site }),
+    body: JSON.stringify({ action, site, entry }),
     signal,
   });
   const result = await response.json().catch(() => null);

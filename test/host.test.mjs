@@ -12,7 +12,7 @@ const project = `${cheso}/agent/project_demo`;
 const projectFilesUrl = `${cheso}/api/v1/project/files/tree?project_id=project_demo`;
 const globalCheso = 'https://cheso.ai';
 
-function startHost({ ask, overlays, credentials, attachmentStore, approveUpload, workdir, webUrl, token = 'test-token' } = {}) {
+function startHost({ ask, overlays, credentials, attachmentStore, approveUpload, workdir, webUrl, listBundles, token = 'test-token' } = {}) {
   const tools = new Map();
   const routes = new Map();
   const inboxListeners = new Set();
@@ -39,6 +39,7 @@ function startHost({ ask, overlays, credentials, attachmentStore, approveUpload,
       if (service === 'userQuestions' && ask) return { ask };
       if (service === 'attachments') return attachmentStore;
       if (service === 'approval' && approveUpload) return { request: approveUpload };
+      if (service === 'pluginManager' && listBundles) return { listBundles };
     },
     inject(services, register) {
       if (services.includes('webServer') && webServer) {
@@ -76,8 +77,8 @@ function startHost({ ask, overlays, credentials, attachmentStore, approveUpload,
     questionPreviews: callId => routes.get('/api/cheso/question-previews').fetch(
       new Request(`http://dsh.local/api/cheso/question-previews?${new URLSearchParams({ call_id: callId })}`),
     ),
-    loginStatus: (siteUrl, action = 'check') => routes.get('/api/cheso/login').fetch(new Request('http://dsh.local/api/cheso/login', {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, site: siteUrl }),
+    loginStatus: (siteUrl, action = 'check', entry) => routes.get('/api/cheso/login').fetch(new Request('http://dsh.local/api/cheso/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, site: siteUrl, entry }),
     })),
     async dispatchWebRequest(request) {
       let result;
@@ -475,6 +476,167 @@ test('the advertised OAuth callback handles a cross-site navigation before DSH r
   const replay = await host.dispatchWebRequest(request);
   assert.equal(new URL(replay.headers.get('location')).searchParams.get('reason'), 'state_mismatch');
   assert.equal(requests.calls.length, 3);
+});
+
+const chesoBundle = (name, enabled = true) => ({
+  name, enabled, rows: [{ rowId: 'cheso', moduleName: 'dsh-cheso-design', entryId: 'include:cheso' }],
+});
+
+test('chat uses the sole active bundle and shares its OAuth client and sign-in with the account panel', async t => {
+  let record;
+  let bundles = [];
+  const webUrl = 'http://127.0.0.1:3080';
+  const host = startHost({ webUrl, token: '', listBundles: async () => bundles, credentials: {
+    readRecord: async () => record,
+    modifyRecord: async (_, mutate) => (record = await mutate(record) ?? record),
+  } });
+  const names = [];
+  mockCheso(t, {
+    [`GET ${cheso}/.well-known/oauth-authorization-server`]: () => Response.json({
+      issuer: cheso, registration_endpoint: `${cheso}/oauth/register`,
+      authorization_endpoint: `${cheso}/oauth/authorize`, token_endpoint: `${cheso}/oauth/token`,
+    }),
+    [`POST ${cheso}/oauth/register`]: ({ body }) => {
+      const { client_name } = JSON.parse(body);
+      names.push(client_name);
+      return Response.json({ client_id: `client_${names.length}` });
+    },
+    [`POST ${cheso}/oauth/token`]: ({ body }) => {
+      assert.equal(body.get('client_id'), 'client_2');
+      return Response.json({ access_token: 'fixture-ppt-access', expires_in: 3600 });
+    },
+    [`GET ${cheso}/api/v1/whoami`]: ({ headers }) => {
+      assert.equal(headers['x-cheso-token'], 'fixture-ppt-access');
+      return { user: { username: 'fixture' } };
+    },
+  });
+
+  assert.equal((await host.loginStatus(cheso, 'start', 'other')).status, 400);
+  const agentFor = text => ({ session: { deriveMessages: () => [{
+    role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }],
+  }] } });
+  const pptMention = { agent: agentFor('使用 dsh-cheso-ppt 查看账号') };
+  const defaultLogin = await host.call('cheso_login', {}, pptMention);
+  assert.equal(new URL(defaultLogin.verification_uri).searchParams.get('client_id'), 'client_1');
+  assert.equal(defaultLogin.entry, 'dsh-cheso-design');
+  assert.deepEqual(await (await host.loginStatus(cheso, 'check', 'ppt')).json(), { status: 'login_required', base_url: cheso });
+  assert.deepEqual(names, ['DSH Cheso Design']);
+
+  const design = chesoBundle('dsh-cheso-design');
+  const ppt = chesoBundle('dsh-cheso-ppt');
+  for (const enabled of [[design, ppt], [ppt, design]]) {
+    bundles = enabled;
+    assert.deepEqual(await host.call('cheso_login', {}, pptMention), defaultLogin);
+  }
+
+  bundles = [chesoBundle('dsh-cheso-design', false), ppt,
+    { name: 'dsh-cheso-translate', enabled: true, rows: [{ rowId: 'translate', moduleName: 'dsh-cheso-translate' }] },
+    { name: 'dsh-cheso-video', enabled: true, rows: [{ rowId: 'cheso', moduleName: 'dsh-cheso-design' }] },
+  ];
+  const agent = agentFor('使用 dsh-cheso-design 查看账号');
+  const blocked = await host.call('cheso_create', { prompt: '做一份汇报' }, { agent });
+  assert.equal(blocked.entry, 'dsh-cheso-ppt');
+  assert.equal(blocked.status, 'login_required');
+  const pptLogin = await host.call('cheso_login', {}, { agent });
+  assert.equal(pptLogin.entry, 'dsh-cheso-ppt');
+  assert.match(host.output('cheso_login').render({}, pptLogin)[0].text, /"entry":"dsh-cheso-ppt"/);
+  const authorization = new URL(pptLogin.verification_uri);
+  assert.equal(authorization.searchParams.get('client_id'), 'client_2');
+  assert.equal((await (await host.loginStatus(cheso, 'start')).json()).verification_uri, pptLogin.verification_uri);
+  assert.deepEqual(await (await host.loginStatus(cheso, 'resume', 'design')).json(), { status: 'login_required', base_url: cheso });
+  assert.equal((await (await host.loginStatus(cheso, 'resume', 'ppt')).json()).verification_uri, pptLogin.verification_uri);
+  assert.equal((await (await host.loginStatus(cheso, 'start', 'ppt')).json()).verification_uri, pptLogin.verification_uri);
+  assert.deepEqual(names, ['DSH Cheso Design', 'DSH Cheso PPT']);
+  assert.deepEqual(await (await host.loginStatus(cheso, 'check', 'design')).json(), { status: 'login_required', base_url: cheso });
+
+  const callback = new URL(authorization.searchParams.get('redirect_uri'));
+  const query = new URLSearchParams({ code: 'test-code', iss: cheso, state: authorization.searchParams.get('state') });
+  const response = await host.dispatchWebRequest({ method: 'GET', url: `${callback.pathname}?${query}`, headers: { host: callback.host } });
+  assert.equal(new URL(response.headers.get('location')).searchParams.get('status'), 'success');
+  for (const entry of ['design', 'ppt']) {
+    assert.deepEqual(await (await host.loginStatus(cheso, 'check', entry)).json(), { status: 'signed_in', base_url: cheso });
+  }
+});
+
+test('new Cheso package names pick their OAuth titles in chat and account panels', async t => {
+  let record;
+  let enabledEntry;
+  const host = startHost({ webUrl: 'http://127.0.0.1:3080', token: '', listBundles: async () => [chesoBundle(enabledEntry)], credentials: {
+    readRecord: async () => record,
+    modifyRecord: async (_, mutate) => (record = await mutate(record) ?? record),
+  } });
+  const names = [];
+  mockCheso(t, {
+    [`GET ${cheso}/.well-known/oauth-authorization-server`]: () => Response.json({
+      issuer: cheso, registration_endpoint: `${cheso}/oauth/register`,
+      authorization_endpoint: `${cheso}/oauth/authorize`, token_endpoint: `${cheso}/oauth/token`,
+    }),
+    [`POST ${cheso}/oauth/register`]: ({ body }) => {
+      names.push(JSON.parse(body).client_name);
+      return Response.json({ client_id: `client_${names.length}` });
+    },
+  });
+
+  for (const suffix of ['image', 'video', 'poster', 'layout-studio']) {
+    const entry = `dsh-cheso-${suffix}`;
+    enabledEntry = entry;
+    const chat = await host.call('cheso_login', {});
+    const panel = await (await host.loginStatus(cheso, 'start', entry)).json();
+    assert.equal(chat.entry, entry);
+    assert.equal(panel.verification_uri, chat.verification_uri);
+  }
+  assert.deepEqual(names, ['DSH Cheso Image', 'DSH Cheso Video', 'DSH Cheso Poster', 'DSH Cheso Layout Studio']);
+  assert.equal((await host.loginStatus(cheso, 'start', 'dsh-cheso-<invalid>')).status, 400);
+});
+
+test('a saved Design grant stays usable when an old pending link is replaced', async t => {
+  const webUrl = 'http://127.0.0.1:3080';
+  const redirectUri = `${webUrl}/cheso/oauth/callback`;
+  const tokenEndpoint = `${cheso}/oauth/token`;
+  const verificationUri = `${cheso}/oauth/authorize?client_id=legacy-client`;
+  const authorization = {
+    clientId: 'legacy-client', tokenEndpoint, accessToken: 'old-access', refreshToken: 'old-refresh',
+    expiresAt: Date.now() - 1000,
+  };
+  let record = { kind: 'grant', payload: {
+    authorization, clientId: 'legacy-client', tokenEndpoint,
+    clientRedirect: redirectUri, clientLogoUri: 'https://www.deepseek.com/favicon.ico',
+    browser: { redirectUri, verificationUri, state: 'legacy-state', expiresAt: Date.now() + 60_000 },
+  } };
+  const host = startHost({ webUrl, token: '', credentials: {
+    readRecord: async () => record,
+    modifyRecord: async (_, mutate) => (record = await mutate(record) ?? record),
+  } });
+  const requests = mockCheso(t, {
+    [`GET ${cheso}/.well-known/oauth-authorization-server`]: Response.json({
+      issuer: cheso, registration_endpoint: `${cheso}/oauth/register`,
+      authorization_endpoint: `${cheso}/oauth/authorize`, token_endpoint: tokenEndpoint,
+    }),
+    [`POST ${cheso}/oauth/register`]: ({ body }) => {
+      assert.equal(JSON.parse(body).client_name, 'DSH Cheso Design');
+      return Response.json({ client_id: 'renamed-client' });
+    },
+    [`POST ${tokenEndpoint}`]: ({ body }) => {
+      assert.equal(body.get('grant_type'), 'refresh_token');
+      assert.equal(body.get('client_id'), 'legacy-client');
+      assert.equal(body.get('refresh_token'), 'old-refresh');
+      return Response.json({ access_token: 'refreshed-access', expires_in: 3600 });
+    },
+    [`GET ${cheso}/api/v1/whoami`]: ({ headers }) => {
+      assert.equal(headers['x-cheso-token'], 'refreshed-access');
+      return { user: { username: 'fixture' } };
+    },
+  });
+
+  const loginRequired = { status: 'login_required', base_url: cheso };
+  assert.deepEqual(await (await host.loginStatus(cheso, 'resume', 'dsh-cheso-design')).json(), loginRequired);
+  assert.deepEqual(await (await host.loginStatus(cheso, 'resume')).json(), loginRequired);
+  assert.equal(requests.calls.length, 0);
+  const login = await (await host.loginStatus(cheso, 'start')).json();
+  assert.equal(new URL(login.verification_uri).searchParams.get('client_id'), 'renamed-client');
+  assert.deepEqual(record.payload.authorization, authorization);
+  assert.deepEqual(await (await host.loginStatus(cheso, 'check', 'dsh-cheso-ppt')).json(), { status: 'signed_in', base_url: cheso });
+  assert.equal(record.payload.authorization.clientId, 'legacy-client');
 });
 
 test('the conversation checks the login card site after switching sites', async t => {

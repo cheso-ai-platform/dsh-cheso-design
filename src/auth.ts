@@ -1,8 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { OAUTH_CLIENT_NAME_PREFIX, oauthClientName } from './login-entry';
 
 export const CHESO_CALLBACK_PATH = 'cheso/oauth/callback';
+type OAuthClientName = ReturnType<typeof oauthClientName>;
 
+const DEFAULT_CLIENT_NAME = oauthClientName();
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 const REFRESH_SKEW_MS = 60_000;
 const CLIENT_LOGO_URI = 'https://www.deepseek.com/favicon.ico';
@@ -39,6 +42,7 @@ type DeviceLogin = {
 // 每个站点的记录包含客户端注册、已生效的授权和进行中的登录。
 type SiteGrant = {
   clientId?: string;
+  clientName?: string;
   clientRedirect?: string;
   clientLogoUri?: string;
   tokenEndpoint?: string;
@@ -86,6 +90,12 @@ function grantOf(record: { kind: string; payload?: unknown } | undefined): SiteG
 /** 生成可写入 DSH 的授权记录，并省略未设置的字段。 */
 function grantRecord(payload: SiteGrant): GrantRecord {
   return { kind: 'grant', payload: Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== undefined)) };
+}
+
+/** 只恢复当前命名规则下、与请求入口匹配的待处理登录。 */
+function matchesPendingClient(grant: SiteGrant, clientName?: OAuthClientName): boolean {
+  return typeof grant.clientName === 'string' && grant.clientName.startsWith(OAUTH_CLIENT_NAME_PREFIX)
+    && (clientName === undefined || clientName === grant.clientName);
 }
 
 // OAuth 元数据提供的地址都必须留在同一站点，尤其是接收授权码和令牌的端点。
@@ -144,16 +154,18 @@ export class ChesoAuthorization {
   }
 
   /** 有可用回调时发起浏览器授权，否则向站点申请设备码。 */
-  async start(signal?: AbortSignal, browserCallback?: string) {
+  async start(signal?: AbortSignal, browserCallback?: string, {
+    clientName: requestedClientName, resumeOnly = false,
+  }: { clientName?: OAuthClientName; resumeOnly?: boolean } = {}) {
     let view: { verification_uri: string; user_code?: string; expires_in: number; expires_at: number } | undefined;
     await this.store.modifyRecord(this.key, async record => {
       signal?.throwIfAborted();
       const grant = grantOf(record);
       const now = Date.now();
-      // 对话工具和登录按钮共用同一份有效的授权挑战。
       const active = browserCallback ? grant.browser : grant.pending;
       if (active?.verificationUri && active.expiresAt > now
-          && (!('redirectUri' in active) || active.redirectUri === browserCallback)) {
+          && (!('redirectUri' in active) || active.redirectUri === browserCallback)
+          && matchesPendingClient(grant, requestedClientName)) {
         view = {
           verification_uri: active.verificationUri,
           ...('userCode' in active ? { user_code: active.userCode } : {}),
@@ -162,6 +174,8 @@ export class ChesoAuthorization {
         };
         return;
       }
+      if (resumeOnly) return;
+      const clientName = requestedClientName ?? DEFAULT_CLIENT_NAME;
       const metadata = await oauthRequest(`${this.base}/.well-known/oauth-authorization-server`, signal);
       if (String(metadata.issuer ?? '').replace(/\/+$/, '') !== this.base) {
         throw new Error('Cheso 授权服务器与当前站点不一致。');
@@ -178,7 +192,7 @@ export class ChesoAuthorization {
       /** 按当前回调地址注册 OAuth 客户端并取得客户端 ID。 */
       const register = async () => {
         const registration = await oauthRequest(sameOrigin(metadata.registration_endpoint, this.base), signal, {
-          client_name: 'DeepSeek Harness',
+          client_name: clientName,
           logo_uri: CLIENT_LOGO_URI,
           redirect_uris: [clientRedirect],
           grant_types: ['authorization_code', 'refresh_token'],
@@ -188,11 +202,12 @@ export class ChesoAuthorization {
         if (!registration.client_id) throw new Error('Cheso 未返回 OAuth 客户端 ID。');
         return String(registration.client_id);
       };
-      // 回调地址和应用图标属于客户端注册信息，变更后在新登录时重新注册。
-      let clientId = grant.clientId && grant.clientRedirect === clientRedirect && grant.clientLogoUri === CLIENT_LOGO_URI
+      // 客户端名称、回调地址和图标变更后在新登录时重新注册。
+      let clientId = grant.clientId && grant.clientName === clientName
+        && grant.clientRedirect === clientRedirect && grant.clientLogoUri === CLIENT_LOGO_URI
         ? grant.clientId : await register();
       const registration = {
-        ...grant, clientId, clientRedirect, clientLogoUri: CLIENT_LOGO_URI, tokenEndpoint, revocationEndpoint, loginError: undefined,
+        ...grant, clientId, clientName, clientRedirect, clientLogoUri: CLIENT_LOGO_URI, tokenEndpoint, revocationEndpoint, loginError: undefined,
       };
       if (!deviceEndpoint) {
         // `state` 关联本次登录，PKCE 校验值 `verifier` 由宿主端保存，换取令牌时提交。
@@ -239,7 +254,7 @@ export class ChesoAuthorization {
       };
       return grantRecord({ ...registration, clientId, pending, browser: undefined });
     });
-    if (!view) throw new Error('Cheso 登录请求未保存。');
+    if (!view && !resumeOnly) throw new Error('Cheso 登录请求未保存。');
     return view;
   }
 
@@ -324,13 +339,16 @@ export class ChesoAuthorization {
   }
 
   /** 在指定时限内等待浏览器回调或轮询设备码。等待超时时返回 false。 */
-  async wait(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+  async wait(timeoutMs: number, signal?: AbortSignal, clientName?: OAuthClientName): Promise<boolean> {
+    // 已生效的授权按站点共享，账号面板只恢复当前入口发起的登录。
+    const forClient = (grant: SiteGrant): SiteGrant => matchesPendingClient(grant, clientName)
+      ? grant : { authorization: grant.authorization };
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       signal?.throwIfAborted();
       let retryAt = deadline;
       let previous: Authorization | undefined;
-      const snapshot = grantOf(await this.store.readRecord(this.key));
+      const snapshot = forClient(grantOf(await this.store.readRecord(this.key)));
       if (snapshot.loginError) throw new LoginAttemptError(snapshot.loginError);
       if (snapshot.browser) {
         // 浏览器回调负责换取令牌，检查登录时只观察凭据记录的变化。
@@ -340,7 +358,7 @@ export class ChesoAuthorization {
       }
       // 将下次轮询时间写入待处理授权记录，使并发等待遵循同一轮询间隔。
       const record = await this.store.modifyRecord(this.key, async current => {
-        const grant = grantOf(current);
+        const grant = forClient(grantOf(current));
         const pending = grant.pending;
         if (!pending || !grant.clientId) return;
         const now = Date.now();
@@ -370,7 +388,7 @@ export class ChesoAuthorization {
           return grantRecord({ ...grant, pending: { ...pending, interval, nextPollAt: retryAt } });
         }
       });
-      const state = grantOf(record);
+      const state = forClient(grantOf(record));
       if (state.loginError) throw new LoginAttemptError(state.loginError);
       if (state.browser) continue;
       if (!state.pending) {

@@ -7,7 +7,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MessageKey, TranslatedProps } from './i18n';
 import {
-  authorizationUrl, loginErrorKey, LoginRequestError, requestLogin, type LoginChallenge,
+  authorizationUrl, loginErrorKey, LoginRequestError, requestLogin, type LoginChallenge, type LoginEntry,
 } from './login';
 
 type Phase = 'checking' | 'signed_out' | 'pending' | 'signed_in' | 'unavailable';
@@ -24,7 +24,9 @@ function isEndedLoginAttempt(key: MessageKey): boolean {
 }
 
 /** 在插件详情页显示当前账号状态，并提供连接账号和观察授权结果的入口。 */
-export function ChesoAccountStatus({ t, disabled, showSite }: TranslatedProps & { disabled?: boolean; showSite?: boolean }) {
+export function ChesoAccountStatus({ t, entry, disabled, showSite }: TranslatedProps & {
+  entry: LoginEntry; disabled?: boolean; showSite?: boolean;
+}) {
   const [phase, setPhase] = useState<Phase>('checking');
   const phaseRef = useRef<Phase>('checking');
   const generation = useRef(0);
@@ -43,13 +45,13 @@ export function ChesoAccountStatus({ t, disabled, showSite }: TranslatedProps & 
   }
 
   /** 发起或恢复一次授权，更新账号区状态，并返回可打开的授权链接。 */
-  async function begin(site?: string, signal?: AbortSignal) {
+  async function begin(action: 'start' | 'resume', site?: string, signal?: AbortSignal) {
     const id = ++generation.current;
     setStarting(true);
     setError(undefined);
     setNotice(undefined);
     try {
-      const result = await requestLogin('start', site, signal);
+      const result = await requestLogin(action, entry, site, signal);
       if (signal?.aborted || id !== generation.current || phaseRef.current === 'signed_in') return;
       if (result.base_url) setBaseUrl(result.base_url);
       if (result.status === 'signed_in') {
@@ -88,7 +90,7 @@ export function ChesoAccountStatus({ t, disabled, showSite }: TranslatedProps & 
     // 浏览器要求在点击时打开标签页。DSH 桌面端把授权链接交给系统浏览器。
     const tab = desktop ? null : window.open('about:blank', '_blank');
     if (tab) tab.opener = null;
-    const href = await begin(site);
+    const href = await begin('start', site);
     if (!href) {
       tab?.close();
       return;
@@ -109,11 +111,11 @@ export function ChesoAccountStatus({ t, disabled, showSite }: TranslatedProps & 
     /** 读取当前站点的登录状态，已有待处理授权时取回授权链接。 */
     async function loadStatus() {
       try {
-        const result = await requestLogin('check', undefined, signal);
+        const result = await requestLogin('check', entry, undefined, signal);
         if (signal.aborted) return;
         if (result.base_url) setBaseUrl(result.base_url);
         if (result.status === 'waiting') {
-          await begin(result.base_url, signal);
+          await begin('resume', result.base_url, signal);
         } else {
           moveTo(result.status === 'signed_in' ? 'signed_in' : 'signed_out');
         }
@@ -139,7 +141,7 @@ export function ChesoAccountStatus({ t, disabled, showSite }: TranslatedProps & 
     };
     // 挂载时读一次当前站点，等待授权期间由轮询刷新。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [entry]);
 
   const expiresAt = challenge?.expires_at ?? 0;
   useEffect(() => {
@@ -162,7 +164,7 @@ export function ChesoAccountStatus({ t, disabled, showSite }: TranslatedProps & 
         return;
       }
       try {
-        const result = await requestLogin('check', challenge.base_url, controller.signal);
+        const result = await requestLogin('check', entry, challenge.base_url, controller.signal);
         if (controller.signal.aborted) return;
         if (result.base_url) setBaseUrl(result.base_url);
         if (result.status === 'signed_in') {
@@ -203,7 +205,7 @@ export function ChesoAccountStatus({ t, disabled, showSite }: TranslatedProps & 
       controller.abort();
       if (timer) clearTimeout(timer);
     };
-  }, [phase, challenge]);
+  }, [phase, challenge, entry]);
 
   const live = !expiredAt && (!expiresAt || expiresAt > Date.now());
   const href = challenge && live ? authorizationUrl(challenge) : undefined;
