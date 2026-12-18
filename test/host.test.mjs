@@ -1262,6 +1262,61 @@ test('Cheso waits for native user answers and skips, then resumes the same task'
   assert.equal(output.render({}, completed)[0].text.includes('6 pages is enough'), false);
 });
 
+test('Cheso restores recommendation suffixes from native answers and prefers exact options', async t => {
+  const topic = 'DeepSeek Harness（推荐）';
+  const style = 'Concise (Recommended)';
+  const questions = [
+    { question: 'Topic?', options: [{ label: topic }, { label: 'Other' }] },
+    { question: 'Style?', options: [{ label: style }] },
+    { question: 'Format?', options: [{ label: 'Slides (Recommended)' }, { label: 'Slides' }] },
+  ];
+  const host = startHost({
+    async ask() {
+      return { answers: [
+        { id: '1', selected: ['DeepSeek Harness'] },
+        { id: '2', selected: ['Concise'] },
+        { id: '3', selected: ['Slides'] },
+      ] };
+    },
+  });
+  let submission;
+  mockCheso(t, {
+    [`GET ${cheso}/api/v1/plans/plan_demo/result`]: () => submission
+      ? { status: 'completed' }
+      : { status: 'interact', interaction: { tool_call_id: 'question_first', questions } },
+    [`GET ${cheso}/api/v1/plans/plan_demo`]: { project_id: 'project_demo' },
+    [`POST ${cheso}/api/v1/plans/plan_demo/interact`]: ({ body }) => {
+      submission = JSON.parse(body);
+      return {};
+    },
+  });
+
+  const result = await host.call('cheso_wait', { task_id: 'plan_demo' }, { agent: {} });
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(submission, {
+    args: { tool_call_id: 'question_first', answers: { 'Topic?': topic, 'Style?': style, 'Format?': 'Slides' } },
+    skip: false,
+  });
+});
+
+test('Cheso rejects an answer that could refer to multiple recommended options', async t => {
+  const host = startHost({
+    ask: async () => ({ answers: [{ id: '1', selected: ['Slides'] }] }),
+  });
+  const requests = mockCheso(t, {
+    [`GET ${cheso}/api/v1/plans/plan_demo/result`]: {
+      status: 'interact',
+      interaction: {
+        questions: [{ question: 'Format?', options: [{ label: 'Slides（推荐）' }, { label: 'Slides (Recommended)' }] }],
+      },
+    },
+    [`GET ${cheso}/api/v1/plans/plan_demo`]: { project_id: 'project_demo' },
+  });
+
+  await assert.rejects(host.call('cheso_wait', { task_id: 'plan_demo' }, { agent: {} }), /Cheso 问答收到无效的用户回复/);
+  assert.equal(requests.calls.some(call => call.arguments[1].method === 'POST'), false);
+});
+
 test('Cheso auto-skip closes the open question and resumes without submitting a skip', async t => {
   const host = startHost({
     ask({ signal }) {
