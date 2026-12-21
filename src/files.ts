@@ -23,6 +23,15 @@ function safeFilename(input: string): string {
   return name && name !== '.' && name !== '..' ? name : 'artifact';
 }
 
+/** DSH 可能对图片转码但保留原名。只修正上传名称，兼容 .jpg 和 .jpeg。 */
+function uploadFilename(source: AttachmentSource): string {
+  const name = safeFilename(source.name);
+  const ext = path.extname(name);
+  if (!source.mime || MIME_TYPES[ext.toLowerCase()] === source.mime) return name;
+  const corrected = Object.keys(MIME_TYPES).find(key => MIME_TYPES[key] === source.mime);
+  return corrected ? path.basename(name, ext) + corrected : name;
+}
+
 /** 校验预签名存储地址的协议和用户信息，再交给上传请求使用。 */
 function storageUrl(raw: string): URL {
   const url = new URL(raw);
@@ -38,69 +47,72 @@ function transferSignal(signal?: AbortSignal): AbortSignal {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-type AttachmentSource = { filename: string; name: string; mime?: string; digest?: string; beforeApproval?: BigIntStats };
+type AttachmentSource = { filename: string; name: string; mime?: string; digest?: string; initialStat?: BigIntStats };
 type PreparedAttachment = { file: Blob; name: string; mime: string; hash: string };
 
-/** 从宿主的最新用户消息捕获附件来源，以便授权后恢复同一次请求。 */
-export function userAttachmentBlocks(agent: ToolDispatchExecution['agent']) {
-  return (agent?.session?.deriveMessages?.() ?? []).reverse()
-    .find(message => message.role === 'user' && message.source.kind === 'user')?.content
-    .filter(block => block.type === 'file' || block.type === 'image') ?? [];
+/** 每次创建或登录重试时，按指定的绝对路径匹配当前会话中的用户附件。 */
+export function requestedAttachments(ctx: any, agent: ToolDispatchExecution['agent'], paths: string[]) {
+  const requested = new Set(paths);
+  for (const file of requested) {
+    if (!path.isAbsolute(file)) {
+      throw new Error('files 只接受绝对路径。请使用 DSH 提供的文件或图片只读副本的完整路径，不要使用文件名、相对路径或附件 ID。缺少必要路径时请用户重新附加文件，不要省略文件创建任务。');
+    }
+  }
+  const selected = new Map<string, AttachmentSource>();
+  if (!requested.size) return selected;
+  const store = ctx.get('attachments');
+  if (!store) return selected;
+  const fsProvider = ctx.get('fs');
+  for (const message of agent?.session?.deriveMessages?.() ?? []) {
+    if (message.role !== 'user' || message.source.kind !== 'user') continue;
+    for (const block of message.content) {
+      if ((block.type !== 'file' && block.type !== 'image') || !('attachment' in block)) continue;
+      const ref = block.attachment;
+      let filename: string | undefined;
+      let visiblePath: string | undefined;
+      try {
+        filename = block.type === 'file' ? store.fileHostPath?.(ref) : store.imageHostPath?.(ref);
+        if (typeof filename !== 'string' || !path.isAbsolute(filename)) continue;
+        visiblePath = fsProvider?.processPathFromHostPath?.(filename);
+      } catch {
+        // 跳过无法解析的历史引用，避免阻塞无关文件。
+        continue;
+      }
+      const keys = visiblePath && visiblePath !== filename ? [filename, visiblePath] : [filename];
+      for (const key of keys) {
+        if (!requested.has(key)) continue;
+        const digest = String(ref.attachmentId);
+        const previous = selected.get(key);
+        if (previous && previous.digest !== digest) throw new Error('附件路径对应多个不同的文件，请重新附加所需文件。');
+        const mime = block.type === 'image' ? block.attachment.mediaType : undefined;
+        const name = ref.name ?? 'image';
+        selected.set(key, { filename, name, mime, digest });
+      }
+    }
+  }
+  return selected;
 }
 
-/** 只信任原请求用户消息中的附件引用。其它路径由 DSH 向用户确认后才读取。 */
-async function authorizedSources(
-  ctx: any, paths: string[], site: string, exec: ToolDispatchExecution,
-  attachmentBlocks: ReturnType<typeof userAttachmentBlocks>,
+/** 合并 DSH 附件元数据与本地路径，预检所有文件后再准备上传。 */
+async function resolveSources(
+  paths: string[], attachments: ReadonlyMap<string, AttachmentSource>, signal: AbortSignal,
 ): Promise<AttachmentSource[]> {
-  const { agent, signal } = exec;
-  const store = ctx.get('attachments');
-  const attached = attachmentBlocks.flatMap(block => {
-    if (!store || block.type !== 'file' && block.type !== 'image' || !('attachment' in block)) return [];
-    const ref = block.attachment;
-    const filename = block.type === 'file' ? store.fileHostPath?.(ref) : store.imageHostPath?.(ref);
-    if (typeof filename !== 'string' || !path.isAbsolute(filename)) return [];
-    const visiblePath = ctx.get('fs')?.processPathFromHostPath?.(filename);
-    const mime = block.type === 'image' ? block.attachment.mediaType : undefined;
-    const name = ref.name ?? `image.${mime?.split('/')[1] ?? 'png'}`;
-    return [{ filename, name, mime, digest: String(ref.attachmentId), visiblePath }];
-  });
-  const approval = ctx.get('approval');
-  let cwd: string | undefined;
-  const needsApproval = new Set<string>();
-  const sources: AttachmentSource[] = [];
+  // 同一附件可能同时以 DSH 可见路径和宿主路径传入，按宿主文件去重并保留首次顺序。
+  const sources = new Map<string, AttachmentSource>();
   for (const requested of paths) {
     signal.throwIfAborted();
-    const matches = attached.filter(file =>
-      requested === file.digest || requested === file.filename || requested === file.visiblePath);
-    const candidates = matches.length ? matches : attached.filter(file => requested === file.name);
-    const selected = new Map(candidates.map(file => [file.digest, file]));
-    if (selected.size > 1) throw new Error('有多个同名附件，请通过 DSH 提供的附件路径指定文件。');
-    const attachment = selected.values().next().value;
+    const attachment = attachments.get(requested);
     if (attachment) {
-      sources.push(attachment);
+      if (!sources.has(attachment.filename)) sources.set(attachment.filename, attachment);
       continue;
     }
-    if (!agent || !approval) throw new Error('当前 DSH 无法确认本地文件上传，请将文件直接附加到消息中。');
-    const workingDirectory = cwd ??= await ctx.workingDirectory.ensure(agent, signal);
-    const requestedPath = path.resolve(workingDirectory, requested);
-    const filename = await canonicalPath(requestedPath);
-    const beforeApproval = await fs.stat(filename, { bigint: true }).catch(() => undefined);
-    if (!beforeApproval?.isFile()) throw new Error(`无法读取附件 ${safeFilename(requestedPath)}，请选择普通文件。`);
-    needsApproval.add(filename);
-    sources.push({ filename, name: path.basename(requestedPath), beforeApproval });
+    const filename = await canonicalPath(requested);
+    if (sources.has(filename)) continue;
+    const initialStat = await fs.stat(filename, { bigint: true }).catch(() => undefined);
+    if (!initialStat?.isFile()) throw new Error(`无法读取附件 ${safeFilename(requested)}，请选择普通文件。`);
+    sources.set(filename, { filename, name: path.basename(requested), initialStat });
   }
-  if (needsApproval.size) {
-    const files = [...needsApproval].map(file => JSON.stringify(file)).join(', ');
-    const outcome = await approval.request({
-      agent, toolName: exec.name, callId: exec.callId, signal,
-      reason: `允许将这些本地文件上传到 ${site} 吗？\n${files}`,
-      displayReason: { en: `Upload these local files to ${site}?\n${files}`, zh: `允许将这些本地文件上传到 ${site} 吗？\n${files}` },
-    });
-    signal.throwIfAborted();
-    if (outcome !== 'allowed-once') throw new Error('本地文件上传未获授权。');
-  }
-  return sources;
+  return [...sources.values()];
 }
 
 function sameFileRevision(first: BigIntStats, second: BigIntStats): boolean {
@@ -117,9 +129,9 @@ async function canonicalPath(filename: string): Promise<string> {
 /** 从已打开的源文件生成私有快照，校验和与上传都使用这份数据。 */
 async function prepareAttachment(source: AttachmentSource, snapshot: string, signal: AbortSignal): Promise<PreparedAttachment> {
   const { filename } = source;
-  const name = safeFilename(source.name);
+  const name = uploadFilename(source);
   const mime = source.mime ?? MIME_TYPES[path.extname(name).toLowerCase()] ?? 'application/octet-stream';
-  // 上传的附件存储目录可能通过宿主路径别名挂载。手动确认的路径则必须仍指向用户看到的位置。
+  // DSH 附件可能通过路径别名挂载，本地路径已在预检时解析。
   const canonical = source.digest ? await canonicalPath(filename) : filename;
   const handle = await fs.open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     .catch(() => { throw new Error(`无法读取附件 ${name}，请选择普通文件。`); });
@@ -129,8 +141,8 @@ async function prepareAttachment(source: AttachmentSource, snapshot: string, sig
     if (!before.isFile() || before.dev !== actual.dev || before.ino !== actual.ino || await canonicalPath(canonical) !== canonical) {
       throw new Error(`附件 ${name} 的路径已变化，或目标不是普通文件。`);
     }
-    if (source.beforeApproval && !sameFileRevision(source.beforeApproval, before)) {
-      throw new Error(`附件 ${name} 在等待审批期间已变化，请重新选择文件。`);
+    if (source.initialStat && !sameFileRevision(source.initialStat, before)) {
+      throw new Error(`附件 ${name} 在准备上传期间已变化，请重新选择文件。`);
     }
     const hash = createHash('md5');
     const digest = source.digest ? createHash('sha256') : undefined;
@@ -158,18 +170,18 @@ async function prepareAttachment(source: AttachmentSource, snapshot: string, sig
 }
 
 export async function uploadAttachments(
-  ctx: any, api: ChesoApi, paths: string[], projectId: string | undefined, exec: ToolDispatchExecution,
-  attachmentBlocks: ReturnType<typeof userAttachmentBlocks>,
+  api: ChesoApi, paths: string[], projectId: string | undefined, signal: AbortSignal,
+  attachments: ReadonlyMap<string, AttachmentSource>,
 ) {
-  const sources = await authorizedSources(ctx, paths, api.base, exec, attachmentBlocks);
+  const sources = await resolveSources(paths, attachments, signal);
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'dsh-cheso-upload-'));
   try {
     const prepared: PreparedAttachment[] = [];
     for (const [index, source] of sources.entries()) {
-      prepared.push(await prepareAttachment(source, path.join(directory, String(index)), exec.signal));
+      prepared.push(await prepareAttachment(source, path.join(directory, String(index)), signal));
     }
     const ids: string[] = [];
-    for (const file of prepared) ids.push(await uploadAttachment(api, file, projectId, exec.signal));
+    for (const file of prepared) ids.push(await uploadAttachment(api, file, projectId, signal));
     return ids;
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
