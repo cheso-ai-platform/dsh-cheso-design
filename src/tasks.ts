@@ -49,6 +49,8 @@ type WaitResult = {
 };
 type StopResult = Pick<WaitResult, 'task_id' | 'status' | 'files'>;
 const TERMINAL = new Set(['completed', 'failed', 'terminated', 'rolled_back']);
+const RECOMMENDATION_SUFFIX = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i;
+const INVALID_QUESTION_REPLY = 'Cheso 问答收到无效的用户回复。';
 
 /** 沿任务接续链查询结果，返回当前链尾的任务 ID 与状态。 */
 type Handoff = (nextId: string, activeId?: string) => void;
@@ -313,12 +315,20 @@ export async function replyToTask(
   const reviewed = questions.map(item => {
     const answer = answers.get(item.id);
     if (!answer || !Array.isArray(answer.selected)
-      || answer.selected.some(label => !item.options?.some(option => option.label === label))
       || (!item.multiSelect && (answer.selected.length > 1 || answer.selected.length && answer.custom))
       || (answer.custom !== undefined && (typeof answer.custom !== 'string' || !answer.custom.trim()))) {
-      throw new Error('Cheso 问答收到无效的用户回复。');
+      throw new Error(INVALID_QUESTION_REPLY);
     }
-    const values = [...answer.selected, ...(answer.custom ? [answer.custom.trim()] : [])];
+    const optionLabels = item.options?.map(option => option.label) ?? [];
+    const selected = answer.selected.map(label => {
+      if (optionLabels.includes(label)) return label;
+      // DSH 可能省略推荐后缀。只有唯一对应时才恢复 Cheso 的原始标签。
+      const matches = new Set(optionLabels.filter(option => option.replace(RECOMMENDATION_SUFFIX, '') === label));
+      if (matches.size !== 1) throw new Error(INVALID_QUESTION_REPLY);
+      const [originalLabel] = matches;
+      return originalLabel;
+    });
+    const values = [...selected, ...(answer.custom ? [answer.custom.trim()] : [])];
     return { question: item.question, label: item.header || item.question, values };
   });
   // DSH 的「跳过」返回空选项；部分跳过时交给 Cheso 处理未回答的题。
