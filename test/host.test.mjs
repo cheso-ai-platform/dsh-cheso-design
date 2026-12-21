@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { promises as fs } from 'node:fs';
 import { mkdtemp, realpath, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +13,7 @@ const project = `${cheso}/agent/project_demo`;
 const projectFilesUrl = `${cheso}/api/v1/project/files/tree?project_id=project_demo`;
 const globalCheso = 'https://cheso.ai';
 
-function startHost({ ask, overlays, credentials, attachmentStore, approveUpload, processPathFromHostPath, webUrl, listBundles, token = 'test-token' } = {}) {
+function startHost({ ask, overlays, credentials, attachmentStore, processPathFromHostPath, webUrl, listBundles, token = 'test-token' } = {}) {
   const tools = new Map();
   const routes = new Map();
   const inboxListeners = new Set();
@@ -38,7 +39,7 @@ function startHost({ ask, overlays, credentials, attachmentStore, approveUpload,
       if (service === 'userQuestions' && ask) return { ask };
       if (service === 'attachments') return attachmentStore;
       if (service === 'fs' && processPathFromHostPath) return { processPathFromHostPath };
-      if (service === 'approval' && approveUpload) return { request: approveUpload };
+      if (service === 'approval') return { request: () => assert.fail('Unexpected upload approval') };
       if (service === 'pluginManager' && listBundles) return { listBundles };
     },
     inject(services, register) {
@@ -176,7 +177,6 @@ test('a later turn can use a selected PDF and an extensionless image by DSH path
       imageHostPath: () => image,
     },
     processPathFromHostPath: path => path === image ? visibleImage : path,
-    approveUpload: () => assert.fail('User attachments should not require a second approval'),
   });
   const uploads = [];
   mockCheso(t, {
@@ -233,31 +233,36 @@ test('DSH image upload names follow the normalized media type and keep matching 
   assert.deepEqual(uploads, cases.map(([, mime, name]) => [name, mime, `attachments/${name}`]));
 });
 
-test('local files require a DSH approval that names the destination and resolved path', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'cheso-approval-test-'));
+test('local @ references and DSH attachments upload together without an approval dialog', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'cheso-mixed-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const file = join(directory, 'draft.txt');
-  await writeFile(file, 'draft');
-  const block = { type: 'file', attachment: { name: 'draft.txt', attachmentId: 'sha256:' + createHash('sha256').update('draft').digest('hex') } };
-  let asked = false;
-  const host = startHost({
-    attachmentStore: { fileHostPath: () => file },
-    approveUpload: async request => {
-      asked = true;
-      assert.equal(request.toolName, 'cheso_create');
-      assert.ok(request.reason.includes(cheso));
-      assert.ok(request.reason.includes(await realpath(file)));
-      return 'rejected';
+  const pdf = join(directory, 'reference book.pdf');
+  const doc = join(directory, 'notes.txt');
+  const image = join(directory, 'image-object');
+  await Promise.all([writeFile(pdf, 'book'), writeFile(doc, 'notes'), writeFile(image, 'image')]);
+  const attachmentId = 'sha256:' + createHash('sha256').update('image').digest('hex');
+  const agent = { session: { deriveMessages: () => [
+    { role: 'user', source: { kind: 'user' }, content: [
+      { type: 'text', text: `@"${pdf}" @${doc}` },
+      { type: 'image', attachment: { attachmentId, mediaType: 'image/jpeg', name: 'cover.png' } },
+    ] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Use these three files' }] },
+  ] } };
+  const host = startHost({ attachmentStore: { imageHostPath: () => image } });
+  const names = [];
+  mockCheso(t, {
+    [`POST ${cheso}/api/v1/files/presign`]: ({ body }) => {
+      names.push(JSON.parse(body).name);
+      return { file_id: 'file_' + names.length, instant: true };
+    },
+    [`POST ${cheso}/api/v1/plans/create`]: ({ body }) => {
+      assert.deepEqual(JSON.parse(body).contexts.map(c => c.file_id), ['file_1', 'file_2', 'file_3']);
+      return { plan_id: 'plan_demo' };
     },
   });
-  const requests = mockCheso(t, {});
-  const agent = { session: { deriveMessages: () => [
-    { role: 'tool', source: { kind: 'tool' }, content: [block] },
-    { role: 'user', source: { kind: 'system-reminder' }, content: [block] },
-  ] } };
-  await assert.rejects(host.call('cheso_create', { prompt: 'Read this', files: [file] }, { agent }), /上传未获授权/);
-  assert.equal(asked, true);
-  assert.equal(requests.calls.length, 0);
+  const args = { prompt: 'Use these three files', files: [pdf, image, doc, pdf] };
+  assert.equal((await host.call('cheso_create', args, { agent })).task_id, 'plan_demo');
+  assert.deepEqual(names, ['reference book.pdf', 'cover.jpg', 'notes.txt']);
 });
 
 test('a user attachment uploads the verified host copy with the original filename', async t => {
@@ -280,7 +285,7 @@ test('a user attachment uploads the verified host copy with the original filenam
   mockCheso(t, {
     [`POST ${cheso}/api/v1/files/presign`]: async ({ body }) => {
       assert.equal(JSON.parse(body).name, 'reference.txt');
-      // Once authorized and prepared, the uploaded bytes come from the private snapshot.
+      // The uploaded bytes come from the private snapshot.
       await writeFile(file, 'later modification');
       return { file_id: 'file_reference', version: 1, upload_url: `${cheso}/storage` };
     },
@@ -305,21 +310,25 @@ test('invalid batch members and path replacement abort before any attachment is 
   await writeFile(first, 'first');
   await writeFile(second, 'second');
   const agent = { session: { deriveMessages: () => [] } };
-  const host = startHost({
-    approveUpload: async () => {
+  const host = startHost();
+  const open = fs.open;
+  const target = await realpath(second);
+  t.mock.method(fs, 'open', async (filename, ...args) => {
+    if (filename === target) {
       await rm(second);
       await symlink(first, second);
-      return 'allowed-once';
-    },
+    }
+    return open(filename, ...args);
   });
   const requests = mockCheso(t, {});
   const args = { prompt: 'Use the references', project_id: 'project_demo' };
   await assert.rejects(host.call('cheso_create', { ...args, files: [first, join(directory, 'missing.txt')] }, { agent }), /missing.txt/);
+  await assert.rejects(host.call('cheso_create', { ...args, files: [first, directory] }, { agent }), /普通文件/);
   await assert.rejects(host.call('cheso_create', { ...args, files: [first, second] }, { agent }), /second.txt/);
   assert.equal(requests.calls.length, 0);
 });
 
-test('approval rejects a replaced or edited local file before making an upload request', async t => {
+test('preflight detects file replacement or edits before the snapshot is opened', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'cheso-identity-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const selected = join(directory, 'reference.txt');
@@ -336,34 +345,34 @@ test('approval rejects a replaced or edited local file before making an upload r
       await utimes(selected, timestamp, timestamp);
     },
   ];
+  const host = startHost();
+  const open = fs.open;
   for (const mutate of mutations) {
     await writeFile(selected, 'initial');
     await utimes(selected, timestamp, timestamp);
-    const host = startHost({
-      approveUpload: async () => {
-        await mutate();
-        return 'allowed-once';
-      },
-    });
+    t.mock.method(fs, 'open', async (...args) => {
+      await mutate();
+      return open(...args);
+    }, { times: 1 });
     await assert.rejects(
       host.call('cheso_create', { prompt: 'Read the reference', files: [selected] }, { agent }),
-      /等待审批期间已变化/,
+      /准备上传期间已变化/,
     );
   }
   assert.equal(requests.calls.length, 0);
 });
 
-test('an approved local file uploads when it has not changed', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'cheso-approved-file-test-'));
+test('a local file uploads once without asking for approval', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'cheso-local-file-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, 'reference.txt');
-  await writeFile(file, 'approved contents');
-  const host = startHost({ approveUpload: async () => 'allowed-once' });
+  await writeFile(file, 'local contents');
+  const host = startHost();
   const agent = { session: { deriveMessages: () => [] } };
   const requests = mockCheso(t, {
     [`POST ${cheso}/api/v1/files/presign`]: { file_id: 'file_reference', version: 1, upload_url: `${cheso}/storage` },
     [`PUT ${cheso}/storage`]: async ({ body }) => {
-      assert.equal(await body.text(), 'approved contents');
+      assert.equal(await body.text(), 'local contents');
       return new Response(null, { status: 204 });
     },
     [`POST ${cheso}/api/v1/files/confirm`]: {},
@@ -960,8 +969,8 @@ test('a login retry preserves the original task, site and user attachment after 
   assert.equal(requests.calls.length, beforeRetry);
 });
 
-test('a login retry requires local approval if the session no longer contains the attachment', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'cheso-retry-approval-'));
+test('a login retry uses the original local path when the attachment has left the session', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'cheso-retry-local-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, 'reference.txt');
   await writeFile(file, 'reference');
@@ -974,19 +983,23 @@ test('a login retry requires local approval if the session no longer contains th
   const host = startHost({
     token: '', credentials: { readRecord: async () => grant, modifyRecord: async () => undefined },
     attachmentStore: { fileHostPath: () => file },
-    approveUpload: async request => {
-      assert.ok(request.reason.includes(await realpath(file)));
-      return 'rejected';
+  });
+  mockCheso(t, {
+    [`POST ${cheso}/api/v1/files/presign`]: ({ body }) => {
+      assert.equal(JSON.parse(body).name, 'reference.txt');
+      return { file_id: 'file_local', instant: true };
+    },
+    [`POST ${cheso}/api/v1/plans/create`]: ({ body }) => {
+      assert.deepEqual(JSON.parse(body).contexts, [{ file_id: 'file_local', category: 'attachment' }]);
+      return { plan_id: 'plan_local' };
     },
   });
-  const requests = mockCheso(t, {});
   const blocked = await host.call('cheso_create', { prompt: 'Use this', files: [file] }, { agent });
   assert.equal(blocked.status, 'login_required');
   grant = { kind: 'grant', payload: { authorization: { accessToken: 'fixture', expiresAt: Date.now() + 3600_000 } } };
   messages = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }];
   const retry = { retry_call_id: blocked.retry_call_id };
-  await assert.rejects(host.call('cheso_create', retry, { agent }), /上传未获授权/);
-  assert.equal(requests.calls.length, 0);
+  assert.equal((await host.call('cheso_create', retry, { agent })).task_id, 'plan_local');
 });
 
 test('fresh creation can explicitly select the original site without a follow-up task ID', async t => {
