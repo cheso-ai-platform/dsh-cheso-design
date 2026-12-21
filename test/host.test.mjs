@@ -136,6 +136,107 @@ test('an account showing zero credits can submit a task directly to Cheso', asyn
   assert.deepEqual(requests.calls.slice(beforeCreate).map(call => call.arguments[0]), [`${cheso}/api/v1/plans/create`]);
 });
 
+test('creation errors return an upgrade link for the current site without resubmitting', async t => {
+  const host = startHost();
+  const responses = [
+    Response.json({}, { status: 402 }),
+    Response.json({ code: 1722 }),
+    Response.json({ code: 2703 }, { status: 429 }),
+    Response.json({ code: 2617 }, { status: 429 }),
+  ];
+  const requests = mockCheso(t, { [`POST ${cheso}/api/v1/plans/create`]: () => responses.shift() });
+  const args = { prompt: '导出 PPTX', project_id: 'project_demo' };
+  for (const reason of ['insufficient_credits', 'insufficient_credits', 'conversion_quota']) {
+    const result = await host.call('cheso_create', args);
+    assert.equal(result.upgrade_reason, reason);
+    assert.equal(result.upgrade_url, `${cheso}/agent/subscribe`);
+    assert.equal(result.project_url, project);
+    const summary = host.output('cheso_create').render(args, result)[0].text.split('[cheso-card]')[0];
+    assert.ok(summary.includes(`[升级 Cheso 套餐](${result.upgrade_url})`));
+    assert.ok(summary.includes(reason === 'conversion_quota' ? '免费版每天可转换 1 次' : '积分不足'));
+  }
+  await assert.rejects(host.call('cheso_create', args), /2617/);
+  assert.equal(requests.calls.length, 4);
+});
+
+test('free-form answers leave the upgrade decision to the model even on completed tasks', async t => {
+  const host = startHost();
+  const answer = '文件转换每人只有 1 次额度，已经用掉了。约 21 小时后恢复。';
+  const requests = mockCheso(t, {
+    [`POST ${cheso}/api/v1/plans/create`]: { plan_id: 'plan_demo', project_id: 'project_demo' },
+    [`GET ${cheso}/api/v1/plans/plan_demo/result`]: { status: 'completed', result: { text: answer } },
+  });
+  await host.call('cheso_create', { prompt: '转换为 PPTX' });
+  host.selectSite('global');
+  const result = await host.call('cheso_wait', { task_id: 'plan_demo' });
+  assert.equal(result.status, 'completed');
+  assert.equal(result.upgrade_reason, undefined);
+  assert.equal(result.upgrade_url, undefined);
+  const summary = host.output('cheso_wait').render({}, result)[0].text;
+  assert.ok(summary.includes(answer));
+  assert.match(summary, /cheso_show_upgrade/);
+
+  const args = { task_id: result.task_id, reason: 'conversion_quota' };
+  const card = await host.call('cheso_show_upgrade', args);
+  assert.equal(card.upgrade_reason, args.reason);
+  assert.equal(card.upgrade_url, `${cheso}/agent/subscribe`);
+  assert.equal(card.project_url, project);
+  const text = host.output('cheso_show_upgrade').render(args, card)[0].text;
+  assert.ok(text.includes('与积分余额分开计算'));
+  assert.ok(text.includes(`[升级 Cheso 套餐](${card.upgrade_url})`));
+  await assert.rejects(host.call('cheso_show_upgrade', { ...args, reason: 'unknown' }), /reason.*one of/);
+  await assert.rejects(host.call('cheso_show_upgrade', { ...args, task_site: globalCheso }), /站点与原任务不一致/);
+  assert.equal(requests.calls.length, 2);
+});
+
+test('only structured codes trigger an automatic upgrade while waiting', async t => {
+  const host = startHost();
+  const cases = [
+    [{ status: 'failed', reason: 'insufficient_credits' }, 'insufficient_credits'],
+    [{ status: 'conversion_quota' }, 'conversion_quota'],
+    [{ status: 'failed', reason: 'LLM error: insufficient_credits (HTTP 402)' }, undefined],
+    [{ status: 'failed', result: { text: '当前账户积分不足。' } }, undefined],
+    [{ status: 'completed', result: { text: '文件转换额度已用完' } }, undefined],
+    [{ status: 'failed', reason: 'File conversion quota exhausted' }, undefined],
+    [Response.json({ code: 2703 }, { status: 429 }), 'conversion_quota'],
+  ];
+  const results = cases.map(([response]) => response);
+  const requests = mockCheso(t, {
+    [`GET ${cheso}/api/v1/plans/plan_demo/result`]: () => results.shift(),
+    [`GET ${cheso}/api/v1/plans/plan_demo`]: { project_id: 'project_demo' },
+  });
+  for (const [, reason] of cases) {
+    const result = await host.call('cheso_wait', { task_id: 'plan_demo' });
+    assert.equal(result.upgrade_reason, reason);
+    assert.equal(result.upgrade_url, reason && `${cheso}/agent/subscribe`);
+  }
+  assert.equal(requests.calls.filter(call => call.arguments[0].endsWith('/result')).length, cases.length);
+});
+
+test('show_upgrade recovers the project from history and does not show a second card for the same task', async t => {
+  const host = startHost();
+  host.selectSite('global');
+  const requests = mockCheso(t, {});
+  const messages = [];
+  function addResult(name, value) {
+    const id = 'call_' + name;
+    messages.push({ role: 'assistant', content: [{ type: 'tool-call', name, id }] },
+      { role: 'tool', source: { callId: id }, content: host.output(name).render({}, value) });
+  }
+  const agent = { session: { deriveMessages: () => [...messages] } };
+  const args = { task_id: 'plan_demo', reason: 'insufficient_credits' };
+  addResult('cheso_wait', { task_id: args.task_id, project_id: 'project_demo', base_url: cheso, status: 'failed' });
+  const card = await host.call('cheso_show_upgrade', args, { agent });
+  assert.equal(card.project_url, project);
+  assert.equal(card.upgrade_url, `${cheso}/agent/subscribe`);
+  assert.equal(card.upgrade_reason, args.reason);
+  addResult('cheso_show_upgrade', card);
+  const repeated = await host.call('cheso_show_upgrade', { ...args, task_site: cheso }, { agent });
+  assert.equal(repeated.status, 'already_shown');
+  assert.doesNotMatch(host.output('cheso_show_upgrade').render(args, repeated)[0].text, /\[cheso-card\]/);
+  assert.equal(requests.calls.length, 0);
+});
+
 test('local files require a DSH approval that names the destination and resolved path', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'cheso-approval-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

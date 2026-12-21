@@ -23,7 +23,7 @@ function startClient({ fetch } = {}) {
       effect() {},
       slots: {
         inject(name, setup) {
-          if (['plugins.bundle.config', 'plugins.detail.section', 'conversation.input.dock', 'tool.call.toolview'].includes(name)) return setup();
+          if (['plugins.bundle.config', 'plugins.detail.section', 'conversation.input.dock', 'tool.call.toolview', 'conversation.chat.turnTail'].includes(name)) return setup();
         },
         register(options, view) {
           const key = options.id ?? options.key;
@@ -111,6 +111,83 @@ test('requesting a new link from a Cheso chat login card retains the full packag
     else if (children) pending.push(children);
   }
   assert.deepEqual(requests, [{ url: '/api/cheso/login', body: { action: 'start', site: 'https://cheso.example', entry: 'dsh-cheso-video' } }]);
+});
+
+test('upgrade actions stay visible at the end of the turn without artifacts or technical errors', () => {
+  const { views, artifacts } = startClient();
+  const site = 'https://cheso.example';
+  const url = `${site}/agent/subscribe`;
+  const project = `${site}/agent/project_demo`;
+  function card(payload) {
+    const callId = 'wait';
+    const state = artifacts.start({}, { event: { type: 'tool/call', data: { callId, name: 'cheso_wait', turn: 1 } } });
+    const updated = artifacts.update({ state }, { event: {
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 1, message: { source: { callId }, content: resultContent({
+        task_id: 'plan_demo', base_url: site, upgrade_url: url, project_url: project, artifacts: [], ...payload,
+      }) } },
+    } });
+    const turn = { status: 'closed', data: new Map([[artifactsKey, updated]]) };
+    const tail = views.get(artifactsKey)({ turn, t: key => key });
+    const [item] = tail.type(tail.props);
+    return item.type(item.props);
+  }
+  for (const [status, upgrade_reason, hint] of [
+    ['completed', 'conversion_quota', 'conversionUpgradeHint'],
+    ['failed', 'insufficient_credits', 'creditsUpgradeHint'],
+  ]) {
+    const rendered = card({ status, upgrade_reason, message: 'raw technical error' });
+    assert.equal(rendered.props['data-status'], upgrade_reason);
+    assert.ok(JSON.stringify(rendered).includes(hint));
+    assert.ok(!JSON.stringify(rendered).includes('raw technical error'));
+    const [upgrade, open] = rendered.props.children.at(-1).props.children;
+    assert.equal(upgrade.type, 'a');
+    assert.equal(upgrade.props.children, 'upgradePlan');
+    assert.equal(upgrade.props.href, url);
+    assert.equal(upgrade.props.target, '_blank');
+    assert.equal(open.props.href, project);
+  }
+  const invalid = card({ status: 'failed', upgrade_reason: 'insufficient_credits', upgrade_url: 'https://other.example/agent/subscribe' });
+  assert.ok(!JSON.stringify(invalid).includes('other.example'));
+});
+
+test('only tool cards trigger upgrades, even when the final reply links to the subscription page', () => {
+  const { views, artifacts } = startClient();
+  assert.equal(typeof views.get('cheso_show_upgrade'), 'function');
+  const site = 'https://cheso.example';
+  const url = `${site}/agent/subscribe`;
+  const task = { task_id: 'plan_demo', base_url: site, project_url: `${site}/agent/project_demo`, artifacts: [] };
+  let state;
+  function add(callId, name, payload) {
+    const event = { type: 'tool/call', data: { turn: 1, name, callId } };
+    assert.ok(artifacts.match(event));
+    state = state ? artifacts.update({ state }, { event }) : artifacts.start({}, { event });
+    const content = resultContent({ ...task, ...payload });
+    state = artifacts.update({ state }, { event: {
+      type: 'tool/result', surfaceOp: 'append', data: { turn: 1, message: { source: { callId }, content } },
+    } });
+  }
+  function cards() {
+    const location = artifacts.buildLocationData({ id: '1', state }, 'turn', null);
+    const turn = { status: 'closed', data: new Map([[location.key, location.value]]) };
+    const tail = views.get(artifactsKey)({ turn, t: key => key });
+    return tail.type(tail.props).filter(Boolean).map(item => item.type(item.props));
+  }
+  add('create', 'cheso_create', { status: 'in_progress' });
+  add('wait', 'cheso_wait', { status: 'completed', answer: '文件转换额度已用完。' });
+  add('failed', 'cheso_wait', { status: 'failed', message: 'LLM error: insufficient_credits' });
+  assert.equal(artifacts.match({ type: 'assistant/message', surfaceOp: 'append', data: {
+    turn: 1, message: { content: [{ type: 'text', text: `无法转换，可[升级 Cheso 额度](${url})。` }] },
+  } }), null);
+  assert.equal(cards().length, 0);
+
+  const upgrade = { status: 'conversion_quota', upgrade_reason: 'conversion_quota', upgrade_url: url };
+  add('show', 'cheso_show_upgrade', upgrade);
+  add('duplicate', 'cheso_show_upgrade', upgrade);
+  const rendered = cards();
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0].props['data-status'], 'conversion_quota');
+  assert.equal(rendered[0].props.children.at(-1).props.children[0].props.href, url);
 });
 
 test('progress links distinguish tasks with the same ID on different sites', () => {

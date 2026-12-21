@@ -3,6 +3,7 @@ export const CHESO_SITES = {
 } as const;
 
 export const CHESO_SITE_OPTIONS = ['configured', 'global'] as const;
+export const SUBSCRIPTION_PATH = '/agent/subscribe';
 export type ChesoSite = (typeof CHESO_SITE_OPTIONS)[number];
 
 /** 旧卡片没有 base_url，使用项目链接还原站点地址。 */

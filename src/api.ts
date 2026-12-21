@@ -4,6 +4,12 @@ export class ChesoApiError extends Error {
   constructor(readonly status: number, readonly code?: number, readonly retryAfter?: number) {
     super(`Cheso API 请求失败（HTTP ${status}${code ? `，错误码 ${code}` : ''}）`);
   }
+
+  get upgradeReason() {
+    if (this.code === 1722 || this.status === 402) return 'insufficient_credits';
+    // 转换和导出共用滑动窗口配额，普通 429 和并发限制不提示升级。
+    if (this.code === 2703) return 'conversion_quota';
+  }
 }
 
 export class FixedTokenRejected extends Error {

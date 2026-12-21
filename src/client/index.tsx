@@ -7,7 +7,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isEmbedFormat } from '../embed-format';
 import { isLoginEntry } from '../login-entry';
-import { projectSite } from '../sites';
+import { SUBSCRIPTION_PATH, projectSite } from '../sites';
+import { isUpgradeReason, type UpgradeReason } from '../upgrade';
 import type { QuestionReceipt } from '../tasks';
 import { FileIcon } from './file-icon';
 import { dictionaries, localeNamespace, type MessageKey, type MessageParams, type Translate, type TranslatedProps } from './i18n';
@@ -26,7 +27,7 @@ const ARTIFACTS_TURN_KEY = 'dsh-cheso-design-artifacts';
 const WAIT_PROGRESS_DOCK = 'dsh-cheso-design-progress';
 const QUESTION_TIMELINE_KIND = 'dsh-cheso-design-questions';
 const QUESTION_TRAJECTORY_KIND = 'dsh-cheso-design-question-trajectory';
-const CARD_TOOLS = ['cheso_create', 'cheso_wait', 'cheso_stop', 'cheso_project_files', 'cheso_login'];
+const CARD_TOOLS = ['cheso_create', 'cheso_wait', 'cheso_show_upgrade', 'cheso_stop', 'cheso_project_files', 'cheso_login'];
 const ACTIVE_TASK_STATUSES = new Set(['running', 'in_progress', 'pending', 'queued']);
 const CARD_INLINE_PADDING = 14;
 const ARTIFACT_ROW_HEIGHT = 38;
@@ -45,6 +46,8 @@ interface CardPayload {
   status?: string;
   project_id?: string;
   project_url?: string;
+  upgrade_reason?: UpgradeReason;
+  upgrade_url?: string;
   answer?: string;
   message?: string;
   artifacts?: Artifact[];
@@ -99,7 +102,12 @@ function parseCard(block: any): CardPayload | null {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         if (Array.isArray(parsed.artifacts)) parsed.artifacts = hideLegacyDirectories(parsed.artifacts);
-        return parsed as CardPayload;
+        const payload = parsed as CardPayload;
+        // 历史记录只恢复明确保存的升级原因或状态，不从任务正文推断。
+        if (!isUpgradeReason(payload.upgrade_reason)) {
+          payload.upgrade_reason = isUpgradeReason(payload.status) ? payload.status : undefined;
+        }
+        return payload;
       }
     } catch {
       return null;
@@ -345,7 +353,7 @@ function ToolCard(props: any) {
   const stopTool = toolName === 'cheso_stop';
   if (phase !== 'result') {
     // 任务进度在输入框上方展示。
-    if (projectQuery || stopTool || toolName === 'cheso_create' || toolName === 'cheso_wait') return null;
+    if (projectQuery || stopTool || toolName === 'cheso_create' || toolName === 'cheso_wait' || toolName === 'cheso_show_upgrade') return null;
     return (
       <div style={styles.card} data-tool="cheso">
         <div style={styles.head}>
@@ -373,7 +381,7 @@ function ToolCard(props: any) {
   // 中间停止状态的卡片数据只供历史恢复；界面沿用原有的文字状态。
   if (stopTool && payload && payload.status !== 'terminated' && !isLoginCard(payload)) return null;
   if (!payload) {
-    if (projectQuery || stopTool) return null;
+    if (projectQuery || stopTool || toolName === 'cheso_show_upgrade') return null;
     return (
       <div style={styles.card} data-tool="cheso">
         <div style={styles.head}>
@@ -505,17 +513,30 @@ function LoginCard({ payload, t }: TranslatedProps & { payload: CardPayload }) {
 /** 渲染任务状态、文件列表与项目入口，登录状态交由授权卡展示。 */
 function ArtifactCard({ payload, openFile, openPreview, t }: ArtifactCardProps) {
   if (isLoginCard(payload)) return <LoginCard payload={payload} t={t} />;
-  const status = payload.status ?? 'running';
+  const upgrade = payload.upgrade_reason;
+  const status = upgrade ?? payload.status ?? 'running';
+  const site = cardTaskSite(payload);
+  const upgradeUrl = upgrade && site && /^https?:\/\//i.test(site)
+    && (!payload.upgrade_url || payload.upgrade_url === site + SUBSCRIPTION_PATH)
+    ? site + SUBSCRIPTION_PATH : undefined;
   const artifacts = payload.artifacts ?? [];
   const scrollable = artifacts.length > MAX_VISIBLE_ARTIFACT_ROWS;
   return (
     <div style={styles.card} data-tool="cheso" data-status={status}>
       <div style={styles.head}>
-        <span style={{ ...styles.dot, background: status === 'failed' ? '#dc2626' : '#3b82f6' }} />
-        <span style={styles.title}>{payload.project_url ? t('artifacts') : payload.task_id ? t('taskId', { id: payload.task_id }) : t('task')}</span>
-        <span style={styles.status}>{statusLabel(t, status, artifacts.length)}</span>
+        <span style={{ ...styles.dot, background: upgrade ? '#d97706' : status === 'failed' ? '#dc2626' : '#3b82f6' }} />
+        {upgrade ? (
+          <span style={styles.title}>{statusLabel(t, status, artifacts.length)}</span>
+        ) : (
+          <>
+            <span style={styles.title}>{payload.project_url ? t('artifacts') : payload.task_id ? t('taskId', { id: payload.task_id }) : t('task')}</span>
+            <span style={styles.status}>{statusLabel(t, status, artifacts.length)}</span>
+          </>
+        )}
       </div>
-      {payload.message && status !== 'insufficient_credits' ? (
+      {upgrade ? (
+        <div style={styles.message}>{t(upgrade === 'conversion_quota' ? 'conversionUpgradeHint' : 'creditsUpgradeHint')}</div>
+      ) : payload.message && status !== 'insufficient_credits' ? (
         <div style={status === 'interact' || status === 'queued' ? styles.message : styles.error}>{payload.message}</div>
       ) : null}
       {artifacts.length > 0 && (
@@ -537,11 +558,18 @@ function ArtifactCard({ payload, openFile, openPreview, t }: ArtifactCardProps) 
           ))}
         </div>
       )}
-      {payload.project_url ? (
-        <div style={{ marginTop: 6 }}>
-          <a href={payload.project_url} target="_blank" rel="noreferrer" style={styles.link}>
-            {t('openInCheso')}
-          </a>
+      {upgradeUrl || payload.project_url ? (
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginTop: 6 }}>
+          {upgradeUrl ? (
+            <a href={upgradeUrl} target="_blank" rel="noopener noreferrer" style={{ ...styles.button, textDecoration: 'none' }}>
+              {t('upgradePlan')}
+            </a>
+          ) : null}
+          {payload.project_url ? (
+            <a href={payload.project_url} target="_blank" rel="noreferrer" style={styles.link}>
+              {t('openInCheso')}
+            </a>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -555,6 +583,7 @@ function statusLabel(t: Translate, status: string, count: number): string {
   switch (status) {
     case 'completed': return t('taskCompleted', { count });
     case 'insufficient_credits': return t('lowCredits');
+    case 'conversion_quota': return t('conversionQuotaReached');
     case 'failed': return t('taskFailed');
     case 'terminated': return t('taskStopped');
     case 'rolled_back': return t('taskRolledBack');
@@ -749,9 +778,9 @@ function isProjectListing(payload: CardPayload): boolean {
   return payload.status === 'completed' && !!payload.project_id && !payload.task_id;
 }
 
-/** 停止结果即使没有产物也放到回合末尾，工具折叠后仍可见。 */
+/** 停止结果和升级入口即使没有产物也放到回合末尾，工具折叠后仍可见。 */
 function isTurnTailCard(payload: CardPayload): boolean {
-  return payload.status === 'terminated' || !!payload.artifacts?.length || isProjectListing(payload);
+  return !!payload.upgrade_reason || payload.status === 'terminated' || !!payload.artifacts?.length || isProjectListing(payload);
 }
 
 function cardTaskSite(payload: CardPayload): string | undefined {
@@ -760,7 +789,7 @@ function cardTaskSite(payload: CardPayload): string | undefined {
 
 /** 为卡片生成去重键，已完成的项目结果按项目链接和文件集合识别。 */
 function artifactCardKey(payload: CardPayload, callId: string): string {
-  if (payload.status === 'completed' && payload.project_url) {
+  if (payload.status === 'completed' && payload.project_url && !payload.upgrade_reason) {
     // 任务结果和项目文件列表可能包含同一批文件，排列顺序可能不同。
     const files = [...new Set(payload.artifacts?.map(file => file.file_id ?? file.name))].sort();
     return JSON.stringify([payload.project_url, files]);
@@ -820,6 +849,8 @@ const artifactTurnDefinition = {
     const isActiveTask = payload.task_id && payload.status && ACTIVE_TASK_STATUSES.has(payload.status);
     if (!isTurnTailCard(payload) && !(isActiveTask && payload.project_url)) return state;
     const key = artifactCardKey(payload, callId);
+    // 已展示的错误码卡片优先，重复的展示调用不再生成第二张。
+    if (payload.upgrade_reason && state.cards.get(key)?.payload.upgrade_reason) return state;
     return { ...state, cards: new Map(state.cards).set(key, card) };
   },
   /** 将非空状态发布到回合位置，并复用未变化的视图数据。 */

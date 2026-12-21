@@ -16,6 +16,7 @@
 | --- | --- |
 | `cheso_create` | 创建任务，立即返回 `task_id` |
 | `cheso_wait` | 等待任务；有提问时先等用户操作，完成后返回在线产物卡 |
+| `cheso_show_upgrade` | 当模型判断文件转换额度用完或积分不足时，展示升级套餐卡片 |
 | `cheso_stop` | 停止正在运行的 Cheso 任务 |
 | `cheso_project_files` | 按项目 ID 或完整项目链接查询已有项目的文件 |
 | `cheso_login` / `cheso_login_wait` | 显示授权卡，然后检查登录状态 |

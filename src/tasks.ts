@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ChesoApi, ChesoApiError, chesoId, type ChesoFile } from './api';
 import { LoginRequired } from './auth';
+import { isUpgradeReason, UPGRADE_REASONS, type UpgradeReason } from './upgrade';
 
 type QuestionOption = { label: string; description?: string };
 type Question = {
@@ -41,6 +42,7 @@ type WaitResult = {
   project_id?: string;
   status: string;
   done: boolean;
+  upgrade_reason?: UpgradeReason;
   answer?: string;
   message?: string;
   files?: ChesoFile[];
@@ -48,7 +50,7 @@ type WaitResult = {
   repliedQuestion?: string;
 };
 type StopResult = Pick<WaitResult, 'task_id' | 'status' | 'files'>;
-const TERMINAL = new Set(['completed', 'failed', 'terminated', 'rolled_back']);
+const TERMINAL = new Set(['completed', 'failed', 'terminated', 'rolled_back', ...UPGRADE_REASONS]);
 const RECOMMENDATION_SUFFIX = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i;
 const INVALID_QUESTION_REPLY = 'Cheso 问答收到无效的用户回复。';
 
@@ -117,7 +119,7 @@ function questionPreviews(interaction?: Interaction): QuestionPreview[] {
 /** 判断网络异常、超时或服务端响应是否允许重试轮询。 */
 function transientPollError(error: unknown): boolean {
   return error instanceof TypeError || error instanceof DOMException && error.name === 'TimeoutError'
-    || error instanceof ChesoApiError && (error.status === 429 || error.status >= 500);
+    || error instanceof ChesoApiError && !error.upgradeReason && (error.status === 429 || error.status >= 500);
 }
 
 /** 停止任务所在的执行链，并短暂确认 Cheso 上报的最终状态。 */
@@ -243,6 +245,9 @@ export async function waitForTask(
   return {
     task_id: current, status: result.status, done: TERMINAL.has(result.status),
     project_id: projectId, answer: result.result?.text, message, files: filesOf(result),
+    // 只接受精确的状态码和失败原因码，其他内容由模型判断。
+    upgrade_reason: isUpgradeReason(result.status) ? result.status
+      : result.status === 'failed' && isUpgradeReason(result.reason) ? result.reason : undefined,
     ...(waitingForUser ? {
       interaction: { key: interactionKey(current, result.interaction), questions, previews: questionPreviews(result.interaction) },
     } : {}),

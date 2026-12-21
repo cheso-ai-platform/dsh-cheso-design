@@ -15,7 +15,8 @@ import { isEmbedFormat } from './embed-format';
 import { uploadAttachments, userAttachmentBlocks } from './files';
 import { chatLoginEntry, oauthClientName, parseLoginEntry, type LoginEntry } from './login-entry';
 import { askWhileQuestionIsOpen, hasDuplicateQuestions, replyToTask, stopTask, waitForTask, type QuestionPreview, type QuestionReceipt } from './tasks';
-import { CHESO_SITE_OPTIONS, CHESO_SITES, projectSite, type ChesoSite, type SiteOptions } from './sites';
+import { CHESO_SITE_OPTIONS, CHESO_SITES, SUBSCRIPTION_PATH, projectSite, type ChesoSite, type SiteOptions } from './sites';
+import { isUpgradeReason, UPGRADE_REASONS, type UpgradeReason } from './upgrade';
 
 export const name = 'cheso';
 
@@ -179,6 +180,8 @@ const artifactCardSchema = {
     status: { type: 'string' },
     project_id: { type: 'string' },
     project_url: { type: 'string' },
+    upgrade_reason: { type: 'string', enum: UPGRADE_REASONS },
+    upgrade_url: { type: 'string' },
     artifacts: {
       type: 'array',
       items: {
@@ -235,11 +238,14 @@ const waitCardSchema = {
 
 /** 整理工具输出中的卡片字段，并将答复摘要限制在 1200 个字符以内。 */
 function cardPayload(view: Record<string, unknown>, config: ChesoConfig, extra: Record<string, unknown> = {}) {
+  const upgrade = isUpgradeReason(view.upgrade_reason) ? view.upgrade_reason : undefined;
   return definedOnly({
     task_id: typeof view.task_id === 'string' ? view.task_id : undefined,
     status: typeof view.status === 'string' ? view.status : 'unknown',
     project_id: typeof view.project_id === 'string' ? view.project_id : undefined,
     project_url: typeof view.project_url === 'string' ? view.project_url : undefined,
+    upgrade_reason: upgrade,
+    upgrade_url: upgrade ? config.baseUrl + SUBSCRIPTION_PATH : undefined,
     message: typeof view.message === 'string' ? view.message : undefined,
     answer: typeof view.answer === 'string' ? view.answer.slice(0, 1200) : undefined,
     artifacts: artifactsOf(view),
@@ -248,6 +254,14 @@ function cardPayload(view: Record<string, unknown>, config: ChesoConfig, extra: 
     previous_task_id: typeof view.previous_task_id === 'string' ? view.previous_task_id : undefined,
     ...extra,
   });
+}
+
+/** 展示套餐入口，不发起请求或改变 Cheso 任务。 */
+function upgradeCard(config: ChesoConfig, reason: UpgradeReason, taskId?: string, projectId?: string) {
+  return cardPayload({
+    status: reason, upgrade_reason: reason, task_id: taskId,
+    project_id: projectId, project_url: projectId ? config.api.projectUrl(projectId) : undefined,
+  }, config);
 }
 
 /** 用任务快照展示已确认的成品，按需补齐项目链接。 */
@@ -312,10 +326,28 @@ function renderCard(payload: Record<string, unknown>, headline: string): { type:
   return [{ type: 'text', text: lines.join('\n') }];
 }
 
+/** 在模型可见的摘要中明确下一步，工具被折叠后也能从回复直接升级。 */
+function renderTaskCard(value: Record<string, unknown>) {
+  if (value.status === 'terminated') return renderCard(value, STOP_SUMMARY);
+  if (value.status === 'login_required') return renderCard(value, DSH_LOGIN_REQUIRED);
+  if (value.upgrade_url) {
+    const hint = value.upgrade_reason === 'conversion_quota'
+      ? '文件转换额度已用完。免费版每天可转换 1 次，与积分余额分开计算。可升级套餐提高转换额度。'
+      : 'Cheso 积分不足。可升级套餐获取更多积分。';
+    return renderCard(value, `${hint}升级卡片已显示，无需再次调用 cheso_show_upgrade。请在回复中说明原因并附上 [升级 Cheso 套餐](${value.upgrade_url})，不要自动重试。`);
+  }
+  const headline = `Cheso 任务 ${value.task_id ?? ''}：${value.status ?? ''}`;
+  if (value.status === 'failed' || value.status === 'rolled_back'
+    || (value.status === 'completed' && Array.isArray(value.artifacts) && !value.artifacts.length)) {
+    return renderCard(value, headline + '\n请根据任务结果判断是否因文件转换额度用完或积分不足而受阻。若是，先调用 cheso_show_upgrade 展示升级卡片，再回复用户。');
+  }
+  return renderCard(value, headline);
+}
+
 /** 按从新到旧的顺序读取宿主保留的 Cheso 工具卡片。 */
 function* historicalCards(agent: ToolDispatchExecution['agent']): Generator<Record<string, unknown>> {
   const messages = agent?.session?.deriveMessages?.() ?? [];
-  const names = new Set(['cheso_create', 'cheso_wait', 'cheso_stop', 'cheso_login', 'cheso_project_files']);
+  const names = new Set(['cheso_create', 'cheso_wait', 'cheso_show_upgrade', 'cheso_stop', 'cheso_login', 'cheso_project_files']);
   const calls = new Set(messages.flatMap(message => message.role === 'assistant'
     ? message.content.flatMap(block => block.type === 'tool-call' && names.has(block.name) ? [block.id] : [])
     : []));
@@ -338,7 +370,7 @@ function* historicalCards(agent: ToolDispatchExecution['agent']): Generator<Reco
 
 /** 从宿主保留的 Cheso 工具结果恢复原站点，兼容只有项目链接的历史卡片。 */
 function historicalTask(taskId: string, agent: ToolDispatchExecution['agent']) {
-  const routes = new Map<string, { projectId?: string; previousTaskId?: string }>();
+  const routes = new Map<string, { projectId?: string; previousTaskId?: string; upgradeReason?: UpgradeReason }>();
   for (const card of historicalCards(agent)) {
     if (card.task_id !== taskId || card.status === 'login_required') continue;
     const base = typeof card.base_url === 'string' ? card.base_url : projectSite(card.project_url);
@@ -346,6 +378,7 @@ function historicalTask(taskId: string, agent: ToolDispatchExecution['agent']) {
     const route = routes.get(base) ?? {};
     if (typeof card.project_id === 'string') route.projectId ??= card.project_id;
     if (typeof card.previous_task_id === 'string') route.previousTaskId ??= card.previous_task_id;
+    if (isUpgradeReason(card.upgrade_reason)) route.upgradeReason ??= card.upgrade_reason;
     routes.set(base, route);
   }
   return routes;
@@ -414,13 +447,16 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
   const unknownSite = '该站点已不在插件配置中。请检查站点设置并重新发起请求。';
   const currentLoginEntry = () => chatLoginEntry(ctx.get('pluginManager'));
 
-  /** 将缺少授权转换为登录卡数据，为项目并发冲突提供可读提示，其余错误直接抛出。 */
-  async function toolFailure(error: unknown, config: ChesoConfig, taskId?: string) {
+  /** 将缺少授权、积分或转换额度的错误转换为可操作的卡片。 */
+  async function toolFailure(error: unknown, config: ChesoConfig, taskId?: string, projectId?: string) {
     if (error instanceof LoginRequired) {
       return {
         ...(taskId ? { task_id: taskId } : {}), embed_base_url: config.embedBaseUrl,
         status: 'login_required', message: error.message, base_url: config.baseUrl, entry: await currentLoginEntry(),
       };
+    }
+    if (error instanceof ChesoApiError && error.upgradeReason) {
+      return upgradeCard(config, error.upgradeReason, taskId, projectId);
     }
     if (error instanceof ChesoApiError && error.code === 2614) {
       throw new Error('该项目已有任务在运行，请等待任务完成后再试。');
@@ -448,9 +484,8 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
     recentTaskRoutes.set(key, { config, projectId, agentType, previousTaskId });
     if (recentTaskRoutes.size > 1024) recentTaskRoutes.delete(recentTaskRoutes.keys().next().value!);
   };
-  const routeTask = (id: string, site: string | undefined, agent: ToolDispatchExecution['agent']): PendingTask => {
+  const routeTask = (id: string, site: string | undefined, history: ReturnType<typeof historicalTask>): PendingTask => {
     chesoId(id);
-    const history = historicalTask(id, agent);
     // 会话历史优先于宿主级缓存，且同一 ID 在不同站点的路由数据独立保存。
     const cachedSites = new Set<string>();
     for (const config of previewConfigs) {
@@ -555,6 +590,8 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
         'Use cheso_wait to handle every Cheso question, including follow-ups and confirmations of a revised outline. The plugin shows the original questions and submits the user’s answers or explicit skips directly. If Cheso closes the question itself, the plugin resumes waiting. ' +
         'Do not recreate Cheso questions with another tool, answer or skip on the user’s behalf, or treat a previous answer as approval of a later question. ' +
         'If cheso_wait returns interact, end the turn and direct the user to the Cheso project to answer. Do not retry until the user says they have answered or skipped there. ' +
+        'If Cheso reports that exhausted file conversion quota or insufficient account credits prevented delivery, even with status completed, call cheso_show_upgrade once before replying. Pass the returned task_id and base_url as task_site. Use conversion_quota for conversion limits and insufficient_credits for low credits. ' +
+        'If upgrade_reason is already present, the card is already shown. Do not call the tool again. Include the returned upgrade_url as a clickable link in your reply, preserve any reported reset time, and do not automatically retry. Never show an upgrade for a successful delivery, temporary concurrency limits, or unrelated errors. ' +
         'When cheso_wait returns completed with artifacts, deliver the online result through its card and the Open in Cheso link. ' +
         'Do not query the same project again for delivery, download artifacts to the workspace, or look for local copies. ' +
         'Let DSH Host handle Cheso credentials. Do not read credential files or extract tokens. ' +
@@ -641,15 +678,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
       },
       output: {
         schema: artifactCardSchema,
-        render: (_args: unknown, value: any) =>
-          renderCard(
-            value,
-            value.status === 'login_required'
-              ? DSH_LOGIN_REQUIRED
-              : value.status === 'insufficient_credits'
-                ? 'Cheso 积分不足'
-                : `Cheso 任务 ${value.task_id ?? ''}：${value.status ?? ''}`,
-          ),
+        render: (_args, value) => renderTaskCard(value),
       },
       /** 上传参考附件并创建任务，同时记住任务所属站点。 */
       async execute({ retry_call_id, task_site, ...input }, exec) {
@@ -667,16 +696,17 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
         const { prompt, files, project_id, follow_up_task_id, agent_type } = request;
         if (!prompt?.trim()) throw new Error('请提供任务需求。');
         const site = retry?.baseUrl ?? task_site;
-        const followedTask = follow_up_task_id ? routeTask(follow_up_task_id, site, exec.agent) : undefined;
+        const followedTask = follow_up_task_id ? routeTask(follow_up_task_id, site, historicalTask(follow_up_task_id, exec.agent)) : undefined;
         const config = followedTask?.config ?? configForSite(site);
         if (!config) throw new Error(unknownSite);
         const agentType = followedTask?.agentType || agent_type || undefined;
         const attachmentBlocks = retry?.attachmentBlocks ?? (files?.length ? userAttachmentBlocks(exec.agent) : []);
         const signal = exec.signal;
         let waitingForLogin = false;
+        let projectId: string | undefined;
         if (retry) retry.inFlight = true;
         try {
-          let projectId = project_id ? projectIdFromReference(project_id, config.baseUrl) : undefined;
+          projectId = project_id ? projectIdFromReference(project_id, config.baseUrl) : undefined;
           let sessionId: string | undefined;
           if (follow_up_task_id) {
             const task = await config.api.request<{ project_id?: string; session_id?: string }>(
@@ -744,7 +774,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
             waitingForLogin = true;
             return { ...await toolFailure(error, config), retry_call_id: retryId };
           }
-          return toolFailure(error, config);
+          return toolFailure(error, config, undefined, projectId);
         } finally {
           // 只有明确的未登录结果可以再次重试，避免在写入结果不明时重复提交。
           if (retry_call_id && !waitingForLogin) retries?.delete(retry_call_id);
@@ -763,6 +793,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
         '每轮提问（包括追问和修改后的再次确认）都由本工具展示 Cheso 原题。用户回答、跳过或 Cheso 结束提问后，继续等待同一任务。' +
         '无需另行发起问答或转发答案。不得代答、代为跳过，或将先前答复视为对新问题的确认。' +
         '如果返回 interact，结束当前回合；请用户到 Cheso 项目处理，等用户确认后再继续等待。' +
+        '即使状态为 completed，也要根据返回内容判断需求是否受阻。因文件转换额度用完或积分不足未完成且未返回 upgrade_reason 时，先调用 cheso_show_upgrade。' +
         '任务完成后返回在线产物卡和 Cheso 项目链接，直接用它们交付。产物保存在 Cheso。',
       parameters: {
         task_id: { type: 'string', required: true, description: 'cheso_create 返回的 task_id。' },
@@ -773,23 +804,11 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
         schema: waitCardSchema,
         presentationMeta: (_args, { question_receipts }) =>
           question_receipts?.length ? { cheso_question_receipts: question_receipts } : null,
-        render: (_args, { question_receipts: _receipts, ...value }) => {
-          if (value.status === 'terminated') {
-            return renderCard(value, STOP_SUMMARY);
-          }
-          return renderCard(
-            value,
-            value.status === 'login_required'
-              ? DSH_LOGIN_REQUIRED
-              : value.status === 'insufficient_credits'
-                ? 'Cheso 积分不足'
-                : `Cheso 任务 ${value.task_id ?? ''}：${value.status ?? ''}`,
-          );
-        },
+        render: (_args, { question_receipts: _receipts, ...value }) => renderTaskCard(value),
       },
       /** 继续轮询原站点上的任务，处理每轮提问并保留已提交的答复记录。 */
       async execute({ task_id, task_site, timeout_sec }, exec) {
-        let pending = routeTask(task_id, task_site, exec.agent);
+        let pending = routeTask(task_id, task_site, historicalTask(task_id, exec.agent));
         const { config } = pending;
         let current = task_id;
         const activity: QuestionActivity = { previews: null, receipts: [] };
@@ -880,11 +899,42 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
               message: '已结束本次等待以处理用户插话。请先处理新消息。',
             }, config, receiptFields());
           }
-          return { ...await toolFailure(error, config, current), ...receiptFields() };
+          return { ...await toolFailure(error, config, current, pending.projectId), ...receiptFields() };
         } finally {
           offInbox?.();
           if (exec.callId) waitQuestionActivity.delete(exec.callId);
         }
+      },
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'cheso_show_upgrade',
+      description:
+        '当 Cheso 任务因文件转换次数用完或积分不足无法交付时，在回复前调用一次，展示升级套餐卡片。' +
+        '即使 cheso_wait 返回 completed，也要根据实际结果判断。已返回 upgrade_reason、已成功交付、并发限制或其他错误时不要调用。' +
+        '仅展示卡片，不会购买、扣费或重试任务。',
+      parameters: {
+        reason: {
+          type: 'string', required: true, enum: UPGRADE_REASONS,
+          description: 'conversion_quota 表示文件转换额度用完，insufficient_credits 表示账号积分不足。',
+        },
+        task_id: { type: 'string', required: true, description: '本次受阻的 Cheso 任务返回的 task_id。' },
+        task_site: { type: 'string', description: '原任务返回的 base_url（如有）。' },
+      },
+      output: {
+        schema: artifactCardSchema,
+        render: (_args, value) => value.status === 'already_shown'
+          ? [{ type: 'text', text: `该任务已展示升级卡片，请直接回复用户。升级地址：${value.upgrade_url}` }]
+          : renderTaskCard(value),
+      },
+      async execute({ reason, task_id, task_site }, exec) {
+        const history = historicalTask(task_id, exec.agent);
+        const { config, projectId } = routeTask(task_id, task_site, history);
+        const shown = history.get(config.baseUrl)?.upgradeReason;
+        if (shown) return { status: 'already_shown', task_id, upgrade_reason: shown, upgrade_url: config.baseUrl + SUBSCRIPTION_PATH };
+        return upgradeCard(config, reason, task_id, projectId);
       },
     }),
   );
@@ -914,7 +964,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
         },
       },
       async execute({ task_id, task_site }, exec) {
-        const task = routeTask(task_id, task_site, exec.agent);
+        const task = routeTask(task_id, task_site, historicalTask(task_id, exec.agent));
         const { config } = task;
         try {
           const result = await stopTask(config.api, task_id, task.previousTaskId, exec.signal);

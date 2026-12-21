@@ -16,6 +16,7 @@ This repository is the public home of the `dsh-cheso-design` plugin for [DeepSee
 | --- | --- |
 | `cheso_create` | Create a task and return its `task_id` immediately |
 | `cheso_wait` | Wait for a task, pausing for your answers when needed, then return its artifact card |
+| `cheso_show_upgrade` | Show a plan upgrade card when the model identifies an exhausted conversion quota or insufficient credits |
 | `cheso_stop` | Stop a running Cheso task |
 | `cheso_project_files` | List an existing project's files by project id or link |
 | `cheso_login` / `cheso_login_wait` | Show the authorization card, then poll the login state |
