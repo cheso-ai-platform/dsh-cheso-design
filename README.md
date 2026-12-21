@@ -61,7 +61,7 @@ Cheso cards, preview controls and site settings follow the language selected in 
 
 ## What leaves your machine
 
-- The prompt you send and the files you attach are uploaded to the selected Cheso site. For other local files, DSH asks you to approve the paths and destination before upload.
+- The selected Cheso site receives the prompt and the files listed in `cheso_create.files`. This parameter accepts only absolute paths. Paths matching files or images you attached in the current conversation, including earlier turns, need no additional approval. For other local files, DSH asks you to approve the paths and destination before upload.
 - The Cheso grant is stored in the DSH credential store, scoped to that site; `cheso_logout` revokes it.
 - Previews are shown through a short-lived URL that the DSH host signs after checking that the caller is the instance owner. The URL stays in browser memory.
 
