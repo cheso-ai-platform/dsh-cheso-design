@@ -6,12 +6,15 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import path from 'node:path';
 import { defineTool, type ToolDispatchExecution, type ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import z from '@deepseek-ai/schemastery';
 import { ChesoApi, ChesoApiError, FixedTokenRejected, chesoId, type ChesoFile } from './api';
 import { CHESO_CALLBACK_PATH, ChesoAuthorization, LoginAttemptError, LoginRequired, type CredentialStore } from './auth';
 import { isEmbedFormat } from './embed-format';
+import { EXPLORE_API, exploreRemixUrl, parseExploreWorkUrl, type ExploreDetail } from './explore';
+import { queryExplore } from './explore-host';
+import { formatOf } from './file-format';
+import { projectRemixRequirements } from './project-remix-draft';
 import { requestedAttachments, uploadAttachments } from './files';
 import { chatLoginEntry, oauthClientName, parseLoginEntry, type LoginEntry } from './login-entry';
 import { askWhileQuestionIsOpen, hasDuplicateQuestions, replyToTask, stopTask, waitForTask, type QuestionPreview, type QuestionReceipt } from './tasks';
@@ -65,11 +68,14 @@ type CreateRequest = {
   project_id?: string;
   follow_up_task_id?: string;
   agent_type?: string;
+  remix_url?: string;
 };
 
 type CreateRetry = {
   request: CreateRequest;
   baseUrl: string;
+  forkedProjectId?: string;
+  projectPrompt?: string;
   inFlight?: boolean;
 };
 
@@ -103,12 +109,6 @@ interface Artifact {
   format: string;
   category?: string;
   created_at?: string;
-}
-
-/** 从文件名推断预览格式，兼容 Dockerfile 等无普通扩展名的文件。 */
-function formatOf(nameOrPath: string): string {
-  const name = (nameOrPath.split(/[\\/]/).pop() ?? '').toLowerCase();
-  return path.extname(name).slice(1) || (isEmbedFormat(name.replace(/^\./, '')) ? name.replace(/^\./, '') : '');
 }
 
 /** 去除站点配置值两端的空白及末尾斜杠，供路由拼接和站点比较使用。 */
@@ -329,6 +329,9 @@ function renderCard(payload: Record<string, unknown>, headline: string): { type:
 function renderTaskCard(value: Record<string, unknown>) {
   if (value.status === 'terminated') return renderCard(value, STOP_SUMMARY);
   if (value.status === 'login_required') return renderCard(value, DSH_LOGIN_REQUIRED);
+  if (value.status === 'project_forked') {
+    return renderCard(value, 'Cheso 项目副本已创建，等待用户说明要修改的内容。请附上副本链接并结束本轮。用户要求修改时，用副本的 project_id、base_url 和用户原话调用 cheso_create。');
+  }
   if (value.upgrade_url) {
     const hint = value.upgrade_reason === 'conversion_quota'
       ? '文件转换额度已用完。免费版每天可转换 1 次，与积分余额分开计算。可升级套餐提高转换额度。'
@@ -575,6 +578,8 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
         'If cheso_whoami reports signed_in false and the user wants account information, call cheso_login. The active plugin bundles determine the login entry. ' +
         'After the user completes OAuth and asks to continue a blocked creation, call cheso_create with the retry_call_id from that creation result. It reuses the original request, file paths, and site. Do not compose a new request. If a fixed API token was rejected, tell the user to update or remove it in their DSH configuration or startup environment. ' +
         'When creating or revising a deliverable in a named project, call cheso_create directly with project_id. ' +
+        'When the user explicitly requests a Cheso Explore remix, pass the /explore/compilation_… link only in cheso_create.remix_url. For a project, pass only the changes the user actually requested as prompt. Leave prompt empty if there are no changes, so the tool returns the project copy without creating a task. Then tell the user the copy is ready and invite their changes. If they refer to this copy later, use its project_id and base_url as task_site. ' +
+        'If a project copy exists but task creation is unconfirmed, report the copy link and have the user check its task status. When the user explicitly asks to create the task after checking, use the returned copy project_id rather than submitting remix_url again. Apply the login retry rule if the tool returns retry_call_id. ' +
         'Copy the user’s original task wording into cheso_create.prompt verbatim, including their priorities. ' +
         'Cheso cannot see DSH chat history. Before creating a task, check whether the user asks to use files or images from this or earlier turns, even if you already read them. ' +
         'Every path in cheso_create.files is uploaded directly to the selected Cheso site without a separate upload prompt. If it is unclear which files the user wants to upload, ask the user to confirm the file list and wait for their reply before calling cheso_create. Do not guess or upload extra files. ' +
@@ -665,19 +670,21 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
         'files 中的文件会直接上传到所选 Cheso 站点，不弹上传授权框。若不确定用户要上传哪些文件，必须在调用前向用户确认文件清单，等用户答复后再创建任务。' +
         '由 DSH 检查 Cheso 登录状态，Cheso 后台在创建时校验积分。' +
         '用户指定已有项目继续做时，将项目 ID 或完整链接填入 project_id，直接调用此工具。' +
+        '用户明确要求参考 Cheso 探索作品做同款时，在 remix_url 里填入完整作品链接。项目类未给出修改需求时留空 prompt，工具只复制项目。' +
         '用户更正或补充当前 Cheso 任务的需求时，传入 follow_up_task_id，把消息发到该任务的 Cheso 对话。' +
         '只有用户要求查看项目文件或任务确实需要选取某个文件时，才调用 cheso_project_files。' +
         '创建成功后用返回的 task_id 调用一次 cheso_wait 等待结果。',
       parameters: {
         prompt: {
           type: 'string',
-          description: '新建时必须逐字传入用户的任务原话。只在用户明确引用前文时附上用户提供或确认的相关原文。不要改写，也不要补充受众、语言、风格、大纲、输出格式或其他未指定的信息。',
+          description: '逐字传入用户的任务原话。项目做同款只传用户明确填写的修改需求，作品链接放在 remix_url，没有修改需求时留空 prompt。只在用户明确引用前文时附上用户提供或确认的相关原文。不要改写或补充未指定的信息。',
         },
         files: {
           type: 'array', items: { type: 'string' },
           description: '仅传用户要求上传的文件或图片的绝对路径，范围不清时先向用户确认。@ 引用只传路径，去掉 @ 和外层引号。本轮或历史附件即使已读过，也要原样传入 DSH 只读副本路径（图片可能没有扩展名）。缺少必要路径时请用户补充，不要省略文件创建任务。',
         },
         project_id: { type: 'string', description: '继续在已有 Cheso 项目中创建或修改产物时，传入用户提供的项目 ID 或完整项目链接。' },
+        remix_url: { type: 'string', description: '用户明确要求做同款的 Cheso 探索作品完整链接（/explore/compilation_…）。项目类会先复制项目再创建任务。请单独传入 remix_url，留空 project_id 和 follow_up_task_id。' },
         follow_up_task_id: { type: 'string', description: '给 Cheso 对话发送更正或补充消息时，传入 cheso_create 或 cheso_wait 返回的当前任务 ID。' },
         task_site: { type: 'string', description: '原任务或授权卡中的 base_url。省略时，新请求使用当前站点。' },
         retry_call_id: { type: 'string', description: '授权完成后继续创建时，只传之前 login_required 结果的 retry_call_id，插件会恢复原请求。' },
@@ -700,20 +707,72 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
           throw new Error('重试须沿用原站点和原请求。');
         }
         const request = retry?.request ?? input;
-        const { prompt, files, project_id, follow_up_task_id, agent_type } = request;
-        if (!prompt?.trim()) throw new Error('请提供任务需求。');
+        const { prompt, files, project_id, follow_up_task_id, agent_type, remix_url } = request;
         const site = retry?.baseUrl ?? task_site;
+        const remix = remix_url === undefined ? undefined : parseExploreWorkUrl(remix_url);
+        if (remix_url !== undefined && !remix) throw new Error('请提供有效的 Cheso 探索作品链接。');
+        if (!remix && !prompt?.trim()) throw new Error('请提供任务需求。');
+        if (remix && (project_id || follow_up_task_id)) throw new Error('做同款需要新建任务，请去掉已有项目或任务 ID。');
         const followedTask = follow_up_task_id ? routeTask(follow_up_task_id, site, historicalTask(follow_up_task_id, exec.agent)) : undefined;
-        const config = followedTask?.config ?? configForSite(site);
+        const selected = followedTask?.config ?? configForSite(site);
+        const matchesRemix = (candidate: ChesoConfig) => URL.canParse(candidate.baseUrl) &&
+          remix?.origin === new URL(candidate.baseUrl).origin;
+        const config = remix && site === undefined && selected && !matchesRemix(selected)
+          ? previewConfigs.find(matchesRemix) : selected;
         if (!config) throw new Error(unknownSite);
+        if (remix && !matchesRemix(config)) throw new Error('做同款链接与请求指定的 Cheso 站点不一致。');
         const agentType = followedTask?.agentType || agent_type || undefined;
         const signal = exec.signal;
         let waitingForLogin = false;
+        let forkedProjectId = retry?.forkedProjectId;
+        let projectPrompt = retry?.projectPrompt;
         let projectId: string | undefined;
         if (retry) retry.inFlight = true;
         try {
           const sources = requestedAttachments(ctx, exec.agent, files ?? []);
-          projectId = project_id ? projectIdFromReference(project_id, config.baseUrl) : undefined;
+          projectId = forkedProjectId ?? (project_id ? projectIdFromReference(project_id, config.baseUrl) : undefined);
+          const contexts: Array<{ file_id?: string; id?: string; category: 'attachment'; meta?: Record<string, string> }> = [];
+          if (remix && !forkedProjectId) {
+            const detailUrl = new URL(`${EXPLORE_API}/detail`, config.baseUrl);
+            detailUrl.searchParams.set('id', remix.id);
+            const detailResponse = await queryExplore('detail', config.baseUrl, new Request(detailUrl, { signal }));
+            if (!detailResponse.ok) throw new Error('无法读取该 Cheso 探索作品，请确认作品链接仍然公开可用。');
+            const detail = await detailResponse.json() as ExploreDetail;
+            if (detail.type === 'project') {
+              projectPrompt ??= projectRemixRequirements(prompt, remix, exec.agent);
+              const sourceProjectId = detail.remix_project_id;
+              if (!sourceProjectId) throw new Error('这个探索作品没有可用于做同款的公开项目引用。');
+              const fork = await config.api.forkProject(sourceProjectId, detail.compilation_id, signal, config.devSet).catch(error => {
+                if (error instanceof ChesoApiError && (error.status === 403 || error.code === 2410)) {
+                  throw new Error(`当前 Cheso 授权无法复制这个项目。可在 Cheso 网页继续。\n${exploreRemixUrl(config.baseUrl, detail)}`);
+                }
+                throw error;
+              });
+              if (!fork?.project_id || !/^project_[A-Za-z0-9]+$/.test(fork.project_id) ||
+                  fork.project_id === sourceProjectId || (fork.forked_from && fork.forked_from !== sourceProjectId)) {
+                throw new Error('Cheso 未确认项目副本。请先在 Cheso 检查是否已创建副本。');
+              }
+              forkedProjectId = projectId = fork.project_id;
+            } else {
+              if (!prompt?.trim()) throw new Error('请提供文件做同款的任务需求。');
+              const ref = detail.remix_ref;
+              if (!ref) throw new Error('这个探索作品没有可用于做同款的公开参考文件。');
+              contexts.push({
+                id: randomUUID(),
+                category: 'attachment',
+                meta: {
+                  compilation_id: detail.compilation_id,
+                  ref_file_id: ref.file_id,
+                  ...(ref.compilation_ref_id ? { compilation_ref_id: ref.compilation_ref_id } : {}),
+                },
+              });
+            }
+          }
+          if (forkedProjectId && !projectPrompt) {
+            return cardPayload({
+              status: 'project_forked', project_id: forkedProjectId, project_url: config.api.projectUrl(forkedProjectId),
+            }, config);
+          }
           let sessionId: string | undefined;
           if (follow_up_task_id) {
             const task = await config.api.request<{ project_id?: string; session_id?: string }>(
@@ -730,12 +789,13 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
           const attachments = files?.length
             ? await uploadAttachments(config.api, files, sessionId ? undefined : projectId, signal, sources)
             : [];
+          for (const file_id of attachments) contexts.push({ file_id, category: 'attachment' });
           let created = await config.api.request<PlanSubmission>(
             '/api/v1/plans/create', {
               body: {
-                prompt, project_id: projectId, agent_type: agentType,
+                prompt: projectPrompt ?? prompt, project_id: projectId, agent_type: agentType,
                 ...(sessionId ? { session_id: sessionId, on_running: 'queue' } : {}),
-                contexts: attachments.length ? attachments.map(file_id => ({ file_id, category: 'attachment' })) : undefined,
+                contexts: contexts.length ? contexts : undefined,
               },
               signal, timeoutMs: 60_000,
             },
@@ -763,7 +823,7 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
             }
           }
           if (!created.plan_id) throw new Error('Cheso 未返回任务 ID。');
-          const project = created.project_id || projectId;
+          const project = forkedProjectId ?? (created.project_id || projectId);
           const previousTaskId = created.plan_status === 'pending' ? followedTask?.previousTaskId ?? follow_up_task_id : undefined;
           const route = { config, projectId: project, agentType, previousTaskId };
           pendingTasks.set(routingKey(config, created.plan_id), route);
@@ -776,10 +836,20 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
           if (error instanceof LoginRequired && session) {
             const retryId = retry_call_id ?? randomUUID();
             const sessionRetries = retries ?? new Map<string, CreateRetry>();
-            sessionRetries.set(retryId, { request, baseUrl: config.baseUrl });
+            sessionRetries.set(retryId, { request, baseUrl: config.baseUrl, forkedProjectId, projectPrompt });
             if (!retries) createRetries.set(session, sessionRetries);
             waitingForLogin = true;
-            return { ...await toolFailure(error, config), retry_call_id: retryId };
+            return {
+              ...await toolFailure(error, config), retry_call_id: retryId,
+              ...(forkedProjectId ? { project_id: forkedProjectId, project_url: config.api.projectUrl(forkedProjectId) } : {}),
+            };
+          }
+          if (forkedProjectId && !(error instanceof ChesoApiError && error.upgradeReason)) {
+            signal?.throwIfAborted();
+            return cardPayload({
+              status: 'unknown', project_id: forkedProjectId, project_url: config.api.projectUrl(forkedProjectId),
+              message: '项目副本已创建，生成任务尚未确认。请打开副本检查任务状态。',
+            }, config);
           }
           return toolFailure(error, config, undefined, projectId);
         } finally {
@@ -1165,6 +1235,19 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
   // ---- 浏览器登录、站点选项和只读预览路由 ----
 
   ctx.inject(['connection'], (connectionCtx: any) => {
+    for (const kind of ['list', 'tags', 'detail'] as const) {
+      connectionCtx.connection.fetch.register({
+        path: `${EXPLORE_API}/${kind}`,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        async fetch(request: Request) {
+          const selected = currentConfig().baseUrl;
+          const site = new URL(request.url).searchParams.get('site');
+          if (site !== null && site !== selected) return jsonResponse(409, { error: 'explore_site_changed' });
+          return queryExplore(kind, selected, request);
+        },
+      });
+    }
     connectionCtx.connection.fetch.register({
       path: '/api/cheso/question-previews',
       methods: ['GET'],
@@ -1252,18 +1335,32 @@ export function apply(ctx: any, pluginConfig: PluginConfig): void {
         const query = new URL(request.url).searchParams;
         // 旧版客户端的标签页刷新前，可能仍会请求文档流。
         if (query.has('document')) return jsonResponse(410, { error: 'preview_client_outdated' });
-        const config = previewSite(previewConfigs, query.get('project_url'), query.get('embed_base_url'));
+        const compilationId = query.get('compilation_id');
+        const config = compilationId === null
+          ? previewSite(previewConfigs, query.get('project_url'), query.get('embed_base_url'))
+          : currentConfig();
         if (!config) return jsonResponse(400, { error: 'unknown_cheso_site' });
-        const fileId = query.get('file_id');
-        const versionRaw = query.get('version');
+        let fileId = query.get('file_id');
+        const requestedVersion = Number(query.get('version'));
+        let version = Number.isSafeInteger(requestedVersion) && requestedVersion > 0 ? requestedVersion : undefined;
+        if (compilationId !== null) {
+          if (query.get('site') !== config.baseUrl) return jsonResponse(400, { error: 'unknown_cheso_site' });
+          // 仅为公开合集实际发布的内嵌文件版本签发预览。
+          const detailUrl = new URL(request.url);
+          detailUrl.searchParams.set('id', compilationId);
+          const response = await queryExplore('detail', config.baseUrl, new Request(detailUrl, { signal: request.signal }));
+          if (!response.ok) return response;
+          const { preview } = await response.json() as ExploreDetail;
+          if (preview?.kind !== 'embed') return jsonResponse(404, { error: 'work_unavailable' });
+          fileId = preview.file_id;
+          version = preview.version;
+        }
         if (!fileId || fileId === '.' || fileId === '..') return jsonResponse(400, { error: 'file_id_required' });
-        const requestOptions = { signal: request.signal, devSet: config.devSet };
         let data;
         try {
-          // 首次打开可省略版本查最新文件，续签时可指定正在预览的版本。
-          const requestedVersion = Number(versionRaw);
-          const version = Number.isSafeInteger(requestedVersion) && requestedVersion > 0 ? requestedVersion : undefined;
-          data = await config.api.previewSession(fileId, { ...requestOptions, version });
+          data = await config.api.previewSession(fileId, {
+            signal: request.signal, devSet: config.devSet, version, compilationId: compilationId ?? undefined,
+          });
         } catch (error) {
           if (error instanceof FixedTokenRejected) return jsonResponse(401, { error: error.code });
           if (error instanceof LoginRequired) return jsonResponse(401, { error: 'cheso_login_required' });

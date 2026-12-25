@@ -4,13 +4,15 @@
  * 1. 输入框上方显示任务进度，回合末尾从会话记录恢复产物卡。
  * 2. 侧栏预览标签页内嵌 `/embed/preview`，使用和 ChatGPT 卡片相同的 `postMessage` 协议握手。
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { isEmbedFormat } from '../embed-format';
+import { exploreWorkUrl } from '../explore';
 import { isLoginEntry } from '../login-entry';
 import { SUBSCRIPTION_PATH, projectSite } from '../sites';
 import { isUpgradeReason, type UpgradeReason } from '../upgrade';
 import type { QuestionReceipt } from '../tasks';
 import { FileIcon } from './file-icon';
+import { ExploreIcon, ExplorePanel, explorePanelId, installExploreStyles } from './explore';
 import { dictionaries, localeNamespace, type MessageKey, type MessageParams, type Translate, type TranslatedProps } from './i18n';
 import { authorizationUrl, type LoginEntry } from './login';
 import { QuestionPreviews, useQuestionActivity } from './question-previews';
@@ -525,7 +527,9 @@ function ArtifactCard({ payload, openFile, openPreview, t }: ArtifactCardProps) 
     <div style={styles.card} data-tool="cheso" data-status={status}>
       <div style={styles.head}>
         <span style={{ ...styles.dot, background: upgrade ? '#d97706' : status === 'failed' ? '#dc2626' : '#3b82f6' }} />
-        {upgrade ? (
+        {status === 'project_forked' ? (
+          <span style={styles.title}>{t('projectForked')}</span>
+        ) : upgrade ? (
           <span style={styles.title}>{statusLabel(t, status, artifacts.length)}</span>
         ) : (
           <>
@@ -534,7 +538,9 @@ function ArtifactCard({ payload, openFile, openPreview, t }: ArtifactCardProps) 
           </>
         )}
       </div>
-      {upgrade ? (
+      {status === 'project_forked' ? (
+        <div style={styles.message}>{t('projectForkedHint')}</div>
+      ) : upgrade ? (
         <div style={styles.message}>{t(upgrade === 'conversion_quota' ? 'conversionUpgradeHint' : 'creditsUpgradeHint')}</div>
       ) : payload.message && status !== 'insufficient_credits' ? (
         <div style={status === 'interact' || status === 'queued' ? styles.message : styles.error}>{payload.message}</div>
@@ -879,7 +885,7 @@ function TurnArtifacts({ turn, openFile, openPreview, t }: TurnArtifactsProps) {
   });
 }
 
-type PreviewFileRef = { file_id: string } & Pick<CardPayload, 'embed_base_url' | 'project_url'>;
+type PreviewFileRef = { file_id: string; compilation_id?: string; site?: string } & Pick<CardPayload, 'embed_base_url' | 'project_url'>;
 type PreviewParams = PreviewFileRef & Pick<Artifact, 'name' | 'format'>;
 type PreviewTabProps = TranslatedProps & {
   useTabInfo: () => { tab: { navigation: { address: string; params?: PreviewParams; revision: number } } };
@@ -926,14 +932,18 @@ class PreviewError extends Error {
 
 /** 向宿主端申请最新或指定版本的预览会话。 */
 async function requestContent(
-  { file_id, project_url, embed_base_url }: PreviewFileRef,
+  { file_id, project_url, embed_base_url, compilation_id, site }: PreviewFileRef,
   signal?: AbortSignal,
   version?: number,
 ): Promise<PreviewContent> {
-  const query = new URLSearchParams({ file_id });
-  if (version) query.set('version', String(version));
-  if (project_url) query.set('project_url', project_url);
-  if (embed_base_url) query.set('embed_base_url', embed_base_url);
+  const query = compilation_id && site
+    ? new URLSearchParams({ compilation_id, site })
+    : new URLSearchParams({ file_id });
+  if (!compilation_id) {
+    if (version) query.set('version', String(version));
+    if (project_url) query.set('project_url', project_url);
+    if (embed_base_url) query.set('embed_base_url', embed_base_url);
+  }
   const response = await fetch(`/api/cheso/preview?${query.toString()}`, { signal, cache: 'no-store' });
   if (!response.ok) {
     const result = await response.json().catch(() => null);
@@ -1013,7 +1023,11 @@ function chesoFileUrl(projectUrl: string | undefined, fileId: string | undefined
 }
 
 /** 管理内嵌预览的握手、版本更新和临时地址续签。 */
-function ChesoPreviewFrame({ params, revision, t }: TranslatedProps & { params: PreviewParams; revision: number }) {
+function ChesoPreviewFrame({ params, revision, t, renderError }: TranslatedProps & {
+  params: PreviewParams;
+  revision: number;
+  renderError?: (message: string) => ReactNode;
+}) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const readyRef = useRef(false);
   // 临时文件地址留在内存，localStorage 只保存恢复标签所需的文件和站点信息。
@@ -1021,7 +1035,7 @@ function ChesoPreviewFrame({ params, revision, t }: TranslatedProps & { params: 
   const [error, setError] = useState<PreviewError | string>();
   const [embedUrl, setEmbedUrl] = useState('');
   const embedOrigin = embedUrl ? new URL(embedUrl).origin : '';
-  const { file_id, project_url, embed_base_url } = params;
+  const { file_id, project_url, embed_base_url, compilation_id, site } = params;
 
   /** 记录当前 iframe，并在元素切换时重置就绪状态。 */
   const bindFrame = useCallback((frame: HTMLIFrameElement | null) => {
@@ -1046,12 +1060,12 @@ function ChesoPreviewFrame({ params, revision, t }: TranslatedProps & { params: 
 
   /** 查询文件的预览信息，并验证内嵌页地址使用 HTTP 或 HTTPS。 */
   const fetchContent = useCallback(async (signal: AbortSignal, version?: number) => {
-    const data = await requestContent({ file_id, project_url, embed_base_url }, signal, version);
+    const data = await requestContent({ file_id, project_url, embed_base_url, compilation_id, site }, signal, version);
     if (!URL.canParse(data.embed_url) || !/^https?:$/.test(new URL(data.embed_url).protocol)) {
       throw new PreviewError('previewInvalidEmbedUrl');
     }
     return data;
-  }, [file_id, project_url, embed_base_url]);
+  }, [file_id, project_url, embed_base_url, compilation_id, site]);
 
   /** 保存预览信息。内嵌页地址变化时重载 iframe，同页的版本变化或续签通过消息通知。 */
   const updateContent = useCallback((data: PreviewContent, refreshExpired = false) => {
@@ -1121,9 +1135,11 @@ function ChesoPreviewFrame({ params, revision, t }: TranslatedProps & { params: 
   }, [embedUrl, embedOrigin, error, sendLoad, fetchContent, updateContent]);
 
   if (error) {
+    const message = typeof error === 'string' ? error : t(error.key, error.params);
+    if (renderError) return renderError(message);
     return (
       <div style={{ padding: 16, fontSize: 13, lineHeight: 1.6 }}>
-        <div style={styles.error}>{typeof error === 'string' ? error : t(error.key, error.params)}</div>
+        <div style={styles.error}>{message}</div>
         {params.file_id ? (
           <p style={{ marginTop: 12, opacity: 0.75 }}>
             {t('previewFileStored', { name: params.name ?? params.file_id })}
@@ -1195,6 +1211,27 @@ export function apply(ctx: any): void {
   const settings: SettingsForm = ctx.configForms.get('cheso');
   ctx.effect(() => ctx.locale.register(localeNamespace, dictionaries), 'cheso: dictionaries');
   ctx.effect(() => ensureStyles(), 'cheso:styles');
+  ctx.effect(installExploreStyles, 'cheso:explore-styles');
+  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+    name: 'sidebar.panellist', id: explorePanelId, order: 10, label: () => t('exploreTitle'), locale: localeNamespace,
+  }, ExploreIcon));
+  ctx.slots.inject('main', () => ctx.slots.register({
+    name: 'main', key: explorePanelId, locale: localeNamespace,
+  }, (props: TranslatedProps) => {
+    const workspace = ctx.get?.('uiWorkspace');
+    return <ExplorePanel {...props} startRemix={typeof workspace?.startSession === 'function' ? (work, site) => {
+      workspace.startSession(undefined, {
+        prompt: props.t('exploreRemixPrompt', {
+          title: work.name.replace(/\s+/gu, ' ').trim(),
+          url: exploreWorkUrl(site, work),
+        }),
+        whenDraftExists: 'append',
+      });
+    } : undefined} renderEmbed={(work, file, site, renderError) => (
+      <ChesoPreviewFrame params={{ file_id: file.file_id, compilation_id: work.compilation_id, site, name: work.name, format: file.format }}
+        revision={0} t={props.t} renderError={renderError} />
+    )} />;
+  }));
   // 详情页插槽提供当前包名，账号面板由上方的配置插槽实际渲染。
   ctx.slots.inject('plugins.bundle.config', () => ctx.slots.inject('plugins.detail.section', () =>
     ctx.slots.register({ name: 'plugins.detail.section', id: 'cheso-account-config' }, ({ subject }: BundleDetailAccountProps) => {

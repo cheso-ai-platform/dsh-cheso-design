@@ -62,6 +62,10 @@ function startHost({ ask, overlays, credentials, attachmentStore, processPathFro
   });
   return {
     siteOptions: () => routes.get('/api/cheso/site-options').fetch(),
+    explore: (kind, params = {}) => {
+      const route = `/api/cheso/explore/${kind}`;
+      return routes.get(route).fetch(new Request(`http://dsh.local${route}?${new URLSearchParams(params)}`));
+    },
     selectSite: value => { site = value; },
     hasTool: name => tools.has(name),
     call: (name, args, exec = {}) => {
@@ -94,6 +98,126 @@ function startHost({ ask, overlays, credentials, attachmentStore, processPathFro
     ),
   };
 }
+
+test('Explore only fetches public community works and omits Cheso credentials', async t => {
+  const host = startHost();
+  const work = {
+    compilation_id: 'compilation_demo', name: 'Demo', type: 'file', content_type: 'vimg',
+    author: { username: 'Hank', avatar: 'avatar-beanie-red', user_id: 'user_demo' },
+    tags: [{ tag_code: 'ads_campaigns', tag_label: '广告营销', tag_group: 'usage' }],
+    refs: [{ download_url: 'https://example.test/file' }],
+  };
+  const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.headers.has('authorization'), false);
+    assert.equal(options.headers.has('cookie'), false);
+    assert.equal(options.headers.get('x-client-locale'), 'zh-CN');
+    assert.equal(options.redirect, 'error');
+    if (url.pathname.endsWith('/compilation_demo')) return Response.json({ code: 0, data: work });
+    if (url.pathname.endsWith('/compilation-tags')) return Response.json({ code: 0, data: { tags: null } });
+    return Response.json({
+      code: 0,
+      data: { compilations: [work], page_info: { page_current: 2, page_size: 24, total: 27 } },
+    });
+  });
+  const locale = 'zh-CN';
+  const response = await host.explore('list', {
+    page: 2, locale, sort: 'most_favorite', keyword: ' 报告 ', tag: 'reporting_proposals',
+    scope: 'mine', source: 'official', site: cheso,
+  });
+  assert.equal(response.status, 200);
+  const feed = await response.json();
+  assert.equal(feed.site, cheso);
+  assert.equal(feed.compilations[0].content_type, 'vimg');
+  assert.deepEqual(feed.compilations[0].author, { username: 'Hank', avatar: 'avatar-beanie-red' });
+  assert.deepEqual(feed.compilations[0].tags, [{ tag_label: '广告营销' }]);
+  const list = upstream.mock.calls[0].arguments[0];
+  assert.equal(list.origin, cheso);
+  assert.equal(list.pathname, '/api/v1/compilations');
+  assert.deepEqual(Object.fromEntries(list.searchParams), {
+    page: '2', page_size: '24', scope: 'all', source: 'community', sort_by: 'most_favorite',
+    keyword: '报告', tag_codes: 'reporting_proposals',
+  });
+  const detail = await host.explore('detail', { id: work.compilation_id, locale, site: cheso });
+  assert.deepEqual(await detail.json(), feed.compilations[0]);
+  const tags = await host.explore('tags', { locale, site: cheso });
+  assert.deepEqual(await tags.json(), { tags: [] });
+  assert.equal((await host.explore('detail', { id: '../private', locale })).status, 400);
+  host.selectSite('global');
+  assert.equal((await host.explore('list', { page: 2, locale, site: cheso })).status, 409);
+  assert.equal(upstream.mock.callCount(), 3);
+  assert.equal((await host.explore('list', { page: 2, locale })).status, 200);
+  assert.equal(upstream.mock.calls[3].arguments[0].origin, globalCheso);
+});
+
+test('Explore uses public video URLs and pins supported file previews to the published version', async t => {
+  const host = startHost();
+  const id = 'compilation_demo';
+  const videoUrl = 'https://cdn.example/published-video.mp4?signature=demo';
+  const files = [
+    ['vmotion', 'animation.vmotion', 3],
+    ['html', 'index.html', 1],
+    ['vimg', 'poster.VIMG', 34],
+    ['vppt', 'presentation.vppt', 61],
+    ['png', 'image.png', 3],
+    ['pdf', 'report.pdf', 1],
+  ];
+  let ref = { type: 'file', name: 'movie.mp4', download_url: videoUrl };
+  const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url instanceof URL) {
+      assert.equal(url.href, `${cheso}/api/v1/compilations/${id}`);
+      assert.equal(options.headers.has('x-cheso-token'), false);
+      return Response.json({ code: 0, data: { compilation_id: id, name: 'Demo', type: 'file', refs: [ref] } });
+    }
+    assert.equal(url, `${cheso}/api/v1/files/download_url`);
+    assert.equal(options.headers['X-Cheso-Compilation-Id'], id);
+    assert.deepEqual(JSON.parse(options.body), { file_id: ref.file_id, version: ref.file_version, for_preview: true });
+    return Response.json({ code: 0, data: { preview_session: 'preview-grant', version: ref.file_version } });
+  });
+  assert.deepEqual((await (await host.explore('detail', { id })).json()).preview, { kind: 'video', url: videoUrl });
+  assert.equal((await host.preview({ compilation_id: id, site: cheso })).status, 404);
+  for (const [format, name, version] of files) {
+    ref = { type: 'file', name, file_id: `file_${format}`, file_version: version };
+    const detail = await (await host.explore('detail', { id })).json();
+    assert.deepEqual(detail.preview, { kind: 'embed', format, file_id: ref.file_id, version });
+    const response = await host.preview({ compilation_id: id, site: cheso, file_id: 'file_other', version: 99 });
+    assert.equal(response.status, 200);
+    const grant = await response.json();
+    assert.equal(grant.version, version);
+    assert.equal(grant.embed_url, `${embed}/embed/preview`);
+  }
+  ref = { type: 'file', name: 'archive.zip', file_id: 'file_archive', file_version: 1 };
+  assert.equal((await host.preview({ compilation_id: id, site: cheso })).status, 404);
+  assert.equal(upstream.mock.callCount(), 3 + files.length * 3);
+});
+
+test('Explore sends Vedas content categories upstream before paginating', async t => {
+  const host = startHost();
+  const upstream = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    code: 0,
+    data: { compilations: [], page_info: { page_current: 2, page_size: 24, total: 0 } },
+  }));
+  const categories = {
+    slide: 'ppt,vppt',
+    image: 'image,vimg',
+    video: 'video,vmotion',
+    project: 'project',
+    other: 'other,audio,excel,csv,vboard,code,html,word,pdf,markdown,text',
+  };
+  for (const [category, expected] of Object.entries(categories)) {
+    const result = await host.explore('list', {
+      category, tag: 'ads_campaigns', keyword: '季度报告', sort: 'most_favorite', page: 2,
+    });
+    assert.equal(result.status, 200);
+    const [url] = upstream.mock.calls.at(-1).arguments;
+    assert.equal(url.searchParams.get('content_type'), expected);
+    assert.equal(url.searchParams.get('page'), '2');
+    assert.equal(url.searchParams.get('keyword'), '季度报告');
+    assert.equal(url.searchParams.get('sort_by'), 'most_favorite');
+    assert.equal(url.searchParams.has('tag_codes'), false);
+  }
+  assert.equal((await host.explore('list', { category: 'toString' })).status, 400);
+  assert.equal(upstream.mock.callCount(), Object.keys(categories).length);
+});
 
 test('startup configuration disables switching only when it owns the Cheso config', async () => {
   const cases = [
@@ -135,6 +259,155 @@ test('an account showing zero credits can submit a task directly to Cheso', asyn
   const created = await host.call('cheso_create', { prompt: 'Draw the sky' });
   assert.equal(created.task_id, 'plan_demo');
   assert.deepEqual(requests.calls.slice(beforeCreate).map(call => call.arguments[0]), [`${cheso}/api/v1/plans/create`]);
+});
+
+test('chat remix sends the published file reference to plan creation on the work’s configured site', async t => {
+  const host = startHost();
+  host.selectSite('global');
+  const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url instanceof URL) {
+      assert.equal(url.href, `${cheso}/api/v1/compilations/compilation_demo`);
+      assert.equal(options.headers.has('x-cheso-token'), false);
+      return Response.json({ code: 0, data: {
+        compilation_id: 'compilation_demo', name: 'Demo', type: 'file_collection',
+        refs: [
+          { type: 'file', file_id: 'file_first', compilation_ref_id: '400', file_version: 3 },
+          { type: 'file', file_id: 'file_first', compilation_ref_id: '401', file_version: 7 },
+        ],
+      } });
+    }
+    assert.equal(url, `${cheso}/api/v1/plans/create`);
+    assert.equal(options.method, 'POST');
+    const body = JSON.parse(options.body);
+    assert.equal(body.prompt, '做一页咖啡菜单');
+    assert.equal(body.project_id, undefined);
+    assert.equal(body.contexts.length, 1);
+    assert.match(body.contexts[0].id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(body.contexts[0].meta, {
+      compilation_id: 'compilation_demo',
+      compilation_ref_id: '400',
+      ref_file_id: 'file_first',
+    });
+    assert.equal(body.contexts[0].category, 'attachment');
+    assert.equal(body.contexts[0].file_id, undefined);
+    return Response.json({ code: 0, data: { plan_id: 'plan_remix' } });
+  });
+  const args = { prompt: '做一页咖啡菜单', remix_url: `${cheso}/explore/compilation_demo` };
+  const created = await host.call('cheso_create', args);
+  assert.equal(created.task_id, 'plan_remix');
+  assert.equal(created.base_url, cheso);
+  await assert.rejects(host.call('cheso_create', { ...args, remix_url: 'https://example.test/explore/compilation_demo' }), /站点/);
+  await assert.rejects(host.call('cheso_create', { ...args, project_id: 'project_existing' }), /新建任务/);
+  assert.equal(upstream.mock.callCount(), 2);
+});
+
+test('chat project remix copies the published project once and retries creation in its copy after login', async t => {
+  let accessToken = 'first-authorization';
+  const readGrant = () => accessToken ? {
+    kind: 'grant', payload: { authorization: { accessToken, expiresAt: Date.now() + 3600_000 } },
+  } : undefined;
+  const credentials = {
+    readRecord: async () => readGrant(),
+    modifyRecord: async (_key, update) => await update(readGrant()) ?? readGrant(),
+  };
+  const host = startHost({ credentials, token: '' });
+  const agent = { session: {} };
+  const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url instanceof URL) {
+      assert.equal(url.href, `${cheso}/api/v1/compilations/compilation_project`);
+      assert.equal(options.headers.has('x-cheso-token'), false);
+      return Response.json({ code: 0, data: {
+        compilation_id: 'compilation_project', name: 'Demo', type: 'project',
+        refs: [{ type: 'project', project_id: 'project_source' }],
+      } });
+    }
+    assert.equal(options.method, 'POST');
+    assert.equal(options.headers['x-cheso-token'], accessToken);
+    if (url === `${cheso}/api/v1/projects/project_source/fork`) {
+      assert.equal(options.headers['X-Cheso-Compilation-Id'], 'compilation_project');
+      assert.deepEqual(JSON.parse(options.body), {});
+      return Response.json({ code: 0, data: { project_id: 'project_copy', forked_from: 'project_source' } });
+    }
+    assert.equal(url, `${cheso}/api/v1/plans/create`);
+    assert.equal(options.headers['X-Cheso-Compilation-Id'], undefined);
+    assert.deepEqual(JSON.parse(options.body), { project_id: 'project_copy', prompt: '换成蓝色主题' });
+    if (accessToken === 'first-authorization') {
+      accessToken = undefined;
+      return new Response(null, { status: 401 });
+    }
+    return Response.json({ code: 0, data: { plan_id: 'plan_remix' } });
+  });
+  const blocked = await host.call('cheso_create', {
+    prompt: '请用 Cheso 参考探索作品「示例」做同款。 我的需求：换成蓝色主题',
+    remix_url: `${cheso}/explore/compilation_project`,
+  }, { agent });
+  assert.equal(blocked.status, 'login_required');
+  assert.equal(blocked.project_id, 'project_copy');
+  assert.equal(blocked.project_url, `${cheso}/agent/project_copy`);
+  assert.equal(typeof blocked.retry_call_id, 'string');
+  assert.equal(upstream.mock.callCount(), 3);
+  accessToken = 'renewed-authorization';
+  host.selectSite('global');
+  const result = await host.call('cheso_create', { retry_call_id: blocked.retry_call_id }, { agent });
+  assert.equal(result.task_id, 'plan_remix');
+  assert.equal(result.project_id, 'project_copy');
+  assert.equal(upstream.mock.callCount(), 4);
+});
+
+test('a project remix draft without changes forks only and subsequent edits use the copy', async t => {
+  const host = startHost();
+  const url = `${cheso}/explore/compilation_project`;
+  const draft = `请用 Cheso 参考探索作品「示例」做同款。\n${url}\n\n我的需求：`;
+  const agent = { session: { deriveMessages: () => [
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: draft }] },
+  ] } };
+  const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url instanceof URL) return Response.json({ code: 0, data: {
+      compilation_id: 'compilation_project', name: 'Demo', type: 'project',
+      refs: [{ type: 'project', project_id: 'project_source' }],
+    } });
+    if (url === `${cheso}/api/v1/projects/project_source/fork`) {
+      return Response.json({ code: 0, data: { project_id: 'project_copy' } });
+    }
+    assert.equal(url, `${cheso}/api/v1/plans/create`);
+    assert.deepEqual(JSON.parse(options.body), { project_id: 'project_copy', prompt: '标题改成你好世界' });
+    return Response.json({ code: 0, data: { plan_id: 'plan_edit' } });
+  });
+  const copied = await host.call('cheso_create', {
+    remix_url: url, prompt: '参考原作品生成一份新 PPT',
+  }, { agent });
+  assert.equal(copied.status, 'project_forked');
+  assert.equal(copied.project_id, 'project_copy');
+  assert.equal(copied.project_url, `${cheso}/agent/project_copy`);
+  assert.equal(copied.task_id, undefined);
+  assert.equal(upstream.mock.callCount(), 2);
+  assert.match(host.output('cheso_create').render({}, copied)[0].text, /等待用户说明要修改的内容/);
+  const editing = await host.call('cheso_create', {
+    project_id: copied.project_id, task_site: copied.base_url, prompt: '标题改成你好世界',
+  }, { agent });
+  assert.equal(editing.task_id, 'plan_edit');
+  assert.equal(upstream.mock.callCount(), 3);
+  const withoutPrompt = await host.call('cheso_create', { remix_url: url });
+  assert.equal(withoutPrompt.status, 'project_forked');
+  assert.equal(upstream.mock.callCount(), 5);
+});
+
+test('chat project remix offers the Cheso page when the token scope denies copying', async t => {
+  const host = startHost();
+  const upstream = t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url instanceof URL) return Response.json({ code: 0, data: {
+      compilation_id: 'compilation_project', name: 'Demo', type: 'project',
+      refs: [{ type: 'project', project_id: 'project_source' }],
+    } });
+    assert.equal(url, `${cheso}/api/v1/projects/project_source/fork`);
+    return Response.json({ code: 2410 }, { status: 403 });
+  });
+  const url = `${cheso}/explore/compilation_project`;
+  await assert.rejects(host.call('cheso_create', { prompt: '做同款', remix_url: url }), error => {
+    assert.ok(error.message.includes(url + '/remix'));
+    return true;
+  });
+  assert.equal(upstream.mock.callCount(), 2);
 });
 
 test('creation errors return an upgrade link for the current site without resubmitting', async t => {

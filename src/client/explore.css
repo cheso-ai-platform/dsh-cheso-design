@@ -1,0 +1,578 @@
+.cheso-explore {
+  --cheso-border: var(--dsw-alias-border-l2, #8884);
+  --cheso-surface: var(--dsw-alias-bg-base, Canvas);
+  --cheso-muted: var(--dsw-alias-label-secondary, GrayText);
+  --cheso-hover: var(--dsw-alias-interactive-bg-hover, #8882);
+  --cheso-active: var(--dsw-alias-interactive-bg-active, #8883);
+  --cheso-focus: var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary, #3b82f6));
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  color: var(--dsw-alias-label-primary, CanvasText);
+  background: var(--cheso-surface);
+}
+
+.cheso-explore-icon {
+  display: block;
+  width: 1em;
+  height: 1em;
+  border-radius: 24%;
+  flex: none;
+}
+
+.cheso-explore-content {
+  box-sizing: border-box;
+  max-width: 1540px;
+  margin-inline: auto;
+  padding: clamp(16px, 4vw, 56px);
+}
+
+.cheso-explore-header,
+.cheso-explore-tools,
+.cheso-explore-dialog-heading,
+.cheso-explore-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cheso-explore-header h1 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: clamp(24px, 3vw, 36px);
+  font-weight: 650;
+}
+
+.cheso-explore-tools {
+  margin-block: 24px 14px;
+}
+
+.cheso-explore-tools form {
+  display: flex;
+  flex: 1 1 min(100%, 260px);
+  gap: 8px;
+  max-width: 460px;
+  min-width: 0;
+}
+
+.cheso-explore-tools input {
+  flex: 1;
+  min-width: 0;
+}
+
+.cheso-explore-button,
+.cheso-explore-tools input {
+  box-sizing: border-box;
+  padding: 8px 12px;
+  border: 1px solid var(--cheso-border);
+  border-radius: 8px;
+  color: inherit;
+  background: var(--cheso-surface);
+  font: inherit;
+  font-size: 13px;
+}
+
+.cheso-explore-sort {
+  position: relative;
+  margin-inline-start: auto;
+}
+
+.cheso-explore-sort select {
+  appearance: none;
+  min-height: 34px;
+  padding-block: 6px;
+  padding-inline: 13px 32px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--cheso-hover);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.cheso-explore-sort select:hover {
+  background: var(--cheso-active);
+}
+
+.cheso-explore-sort::after {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-end: 13px;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  color: var(--cheso-muted);
+  transform: translateY(-75%) rotate(45deg);
+  content: '';
+  pointer-events: none;
+}
+
+.cheso-explore-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.cheso-explore-button:hover:not(:disabled) {
+  background: var(--cheso-hover);
+}
+
+.cheso-explore-tags .cheso-explore-button {
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--cheso-muted);
+  line-height: 18px;
+}
+
+.cheso-explore-tags .cheso-explore-button:hover {
+  background: var(--cheso-hover);
+}
+
+.cheso-explore-tags .cheso-explore-button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--cheso-surface) 78%, #ffe15b);
+  color: inherit;
+  font-weight: 550;
+}
+
+.cheso-explore-button:focus-visible,
+.cheso-explore-sort select:focus-visible,
+.cheso-explore-card-trigger:focus-visible,
+.cheso-explore-remix:focus-visible {
+  outline: 2px solid var(--cheso-focus);
+  outline-offset: 2px;
+}
+
+.cheso-explore-button:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.cheso-explore-primary,
+.cheso-explore-primary:hover:not(:disabled) {
+  color: #222019;
+  background: #ffe15b;
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.cheso-explore-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 16px;
+}
+
+.cheso-explore-content-filters {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding-inline-start: 9px;
+}
+
+.cheso-explore-content-filters::before {
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline-start: 3px;
+  width: 1px;
+  height: 14px;
+  background: var(--cheso-border);
+  content: '';
+}
+
+.cheso-explore-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 218px), 1fr));
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cheso-explore-card {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  border: 1px solid var(--cheso-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--cheso-surface) 97%, currentColor);
+}
+
+.cheso-explore-card-trigger {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.cheso-explore-cover,
+.cheso-explore-preview {
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  aspect-ratio: 16 / 10;
+  background: var(--cheso-hover);
+}
+
+.cheso-explore-cover {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+}
+
+.cheso-explore-cover::after {
+  position: absolute;
+  inset: auto 0 0;
+  height: min(90px, 60%);
+  background: linear-gradient(transparent, rgb(23 17 17 / .35));
+  content: '';
+  pointer-events: none;
+}
+
+.cheso-explore-card:hover .cheso-explore-cover::after,
+.cheso-explore-card:focus-within .cheso-explore-cover::after {
+  opacity: 0;
+}
+
+.cheso-explore-type {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  box-sizing: border-box;
+  max-width: calc(100% - 6px);
+  height: 26px;
+  padding: 0 11px 0 8px;
+  border-inline-end: 1px solid #fff3;
+  border-block-end: 1px solid #fff3;
+  border-end-end-radius: 19px;
+  background: rgb(24 24 24 / .68);
+  backdrop-filter: blur(8px);
+  box-shadow: 2px 2px 6px rgb(0 0 0 / .1);
+  color: #fff;
+  font-size: 12px;
+  line-height: 16px;
+  pointer-events: none;
+}
+
+.cheso-explore-glyph {
+  flex: none;
+}
+
+.cheso-explore-type > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cheso-explore-card-tags {
+  position: absolute;
+  inset: auto 8px 8px;
+  z-index: 1;
+  display: flex;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.cheso-explore-card-tag {
+  min-width: 0;
+  padding: 3px 7px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: rgb(131 131 131 / .4);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  font-size: 12px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cheso-explore-remix {
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline-end: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  box-sizing: border-box;
+  min-width: min(80px, calc(100% - 16px));
+  max-width: calc(100% - 16px);
+  min-height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: linear-gradient(92deg, #ffe483, #ffcb4b);
+  box-shadow: inset 0 2px 12px #ffffffb2;
+  color: #272a32;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cheso-explore-remix > :last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cheso-explore-remix:hover {
+  filter: brightness(.97);
+}
+
+@media (hover: hover) {
+  .cheso-explore-remix {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .cheso-explore-card:hover .cheso-explore-remix,
+  .cheso-explore-card:focus-within .cheso-explore-remix {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .cheso-explore-cover img {
+    transition: transform .2s ease-out;
+  }
+
+  .cheso-explore-card:hover .cheso-explore-cover img {
+    transform: scale(1.04);
+  }
+
+  .cheso-explore-cover::after,
+  .cheso-explore-remix {
+    transition: opacity .15s ease;
+  }
+}
+
+.cheso-explore-cover img,
+.cheso-explore-preview img,
+.cheso-explore-preview video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: cover;
+}
+
+.cheso-explore-placeholder {
+  opacity: .55;
+  font-size: 32px;
+}
+
+.cheso-explore-card-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 100%;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  font-size: 14px;
+}
+
+.cheso-explore-card-body strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  flex: 1;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  font-weight: 400;
+  line-height: 20px;
+}
+
+.cheso-explore-author > :last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cheso-explore-muted,
+.cheso-explore-status {
+  color: var(--cheso-muted);
+  font-size: 13px;
+}
+
+.cheso-explore-status p {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+.cheso-explore-next-page {
+  height: 1px;
+}
+
+.cheso-explore-spinner {
+  width: 13px;
+  height: 13px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--cheso-border);
+  border-inline-start-color: currentColor;
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cheso-explore-spinner {
+    animation: cheso-explore-spin .75s linear infinite;
+  }
+}
+
+@keyframes cheso-explore-spin {
+  to { transform: rotate(360deg); }
+}
+
+.cheso-explore-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+  color: var(--cheso-muted);
+  font-size: 12px;
+}
+
+.cheso-explore-author,
+.cheso-explore-likes {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cheso-explore-author {
+  min-width: 0;
+}
+
+.cheso-explore-avatar {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.cheso-explore-avatar-fallback {
+  display: grid;
+  place-items: center;
+  background: var(--cheso-active);
+  font-size: 10px;
+}
+
+.cheso-explore-likes {
+  flex: none;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cheso-explore-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.cheso-explore-dialog {
+  box-sizing: border-box;
+  width: min(720px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  padding: clamp(14px, 3vw, 24px);
+  border: 1px solid var(--cheso-border);
+  border-radius: 14px;
+  color: inherit;
+  background: var(--cheso-surface);
+}
+
+.cheso-explore-dialog::backdrop {
+  background: #0009;
+}
+
+.cheso-explore-dialog-heading {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  margin-bottom: 14px;
+}
+
+.cheso-explore-dialog-heading h2 {
+  margin: 0;
+  font-size: 21px;
+  overflow-wrap: anywhere;
+}
+
+.cheso-explore-dialog-heading button {
+  flex: none;
+}
+
+.cheso-explore-preview {
+  max-height: 58vh;
+  border-radius: 8px;
+}
+
+.cheso-explore-embed {
+  position: absolute;
+  inset: 0;
+}
+
+.cheso-explore-embed-fallback {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  height: 100%;
+}
+
+.cheso-explore-media-message {
+  padding: 8px 12px;
+  color: var(--cheso-muted);
+  background: var(--cheso-surface);
+  font-size: 13px;
+}
+
+.cheso-explore-preview img,
+.cheso-explore-preview video {
+  object-fit: contain;
+}
+
+.cheso-explore-description {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cheso-explore-actions {
+  justify-content: flex-end;
+  margin-top: 16px;
+}

@@ -28,6 +28,7 @@ const clientOptions = {
   target: 'es2020',
   jsx: 'automatic',
   external: ['react', 'react/jsx-runtime'],
+  loader: { '.css': 'text', '.png': 'dataurl' },
   sourcemap: true,
   logLevel: 'info',
   plugins: [{

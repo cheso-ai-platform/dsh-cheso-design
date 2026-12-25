@@ -63,8 +63,8 @@ export class ChesoApi {
   }
 
   /** 发送带站点凭据的 API 请求，解析业务响应。OAuth 凭据收到 401 时刷新后重试一次。 */
-  async request<T>(path: string, { body, signal, timeoutMs = 30_000, devSet }: {
-    body?: object; signal?: AbortSignal; timeoutMs?: number; devSet?: string;
+  async request<T>(path: string, { body, signal, timeoutMs = 30_000, devSet, compilationId }: {
+    body?: object; signal?: AbortSignal; timeoutMs?: number; devSet?: string; compilationId?: string;
   } = {}): Promise<T> {
     signal?.throwIfAborted();
     const fixed = this.fixedToken();
@@ -77,6 +77,7 @@ export class ChesoApi {
         'x-cheso-token': token,
         ...(body ? { 'content-type': 'application/json' } : {}),
         ...(devSet ? { 'X-Dev-Set': devSet } : {}),
+        ...(compilationId ? { 'X-Cheso-Compilation-Id': compilationId } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
       redirect: 'error',
@@ -114,12 +115,18 @@ export class ChesoApi {
     return this.request<{ user?: { username?: string; user_id?: string } }>('/api/v1/whoami', { signal });
   }
 
+  forkProject(projectId: string, compilationId: string, signal?: AbortSignal, devSet?: string) {
+    return this.request<{ project_id?: string; forked_from?: string }>(`/api/v1/projects/${chesoId(projectId)}/fork`, {
+      body: {}, compilationId, signal, devSet, timeoutMs: 60_000,
+    });
+  }
+
   /** 由 Manager 核对读权限，为指定文件版本签发短期预览会话。 */
-  previewSession(fileId: string, { version, signal, devSet }: {
-    version?: number; signal?: AbortSignal; devSet?: string;
+  previewSession(fileId: string, { version, signal, devSet, compilationId }: {
+    version?: number; signal?: AbortSignal; devSet?: string; compilationId?: string;
   } = {}): Promise<PreviewGrant> {
     return this.request('/api/v1/files/download_url', {
-      body: { file_id: fileId, version, for_preview: true }, signal, devSet,
+      body: { file_id: fileId, version, for_preview: true }, signal, devSet, compilationId,
     });
   }
 

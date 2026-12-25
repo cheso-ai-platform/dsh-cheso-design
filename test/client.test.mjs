@@ -6,27 +6,31 @@ import vm from 'node:vm';
 const bundle = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
 const artifactsKey = 'dsh-cheso-design-artifacts';
 
-function startClient({ fetch } = {}) {
+function startClient({ fetch, react, browserGlobals, workspace } = {}) {
   const element = (type, props) => ({ type, props });
   const views = new Map();
+  const exploreSlots = new Map();
   const definitions = new Map();
   let disposeDetail;
-  vm.runInNewContext(bundle, { URL, fetch, window: { __ModuleLoader__: { load({ factory }) {
+  vm.runInNewContext(bundle, { URL, fetch, ...browserGlobals, window: { __ModuleLoader__: { load({ factory }) {
     factory(() => ({
       jsx: element,
       jsxs: element,
       useEffect(setup) { disposeDetail = setup(); },
       useState(initial) { return [initial, () => {}]; },
+      ...react,
     })).apply({
       locale: { bind: () => key => key },
       configForms: { get: () => ({}) },
+      get: service => service === 'uiWorkspace' ? workspace : undefined,
       effect() {},
       slots: {
         inject(name, setup) {
-          if (['plugins.bundle.config', 'plugins.detail.section', 'conversation.input.dock', 'tool.call.toolview', 'conversation.chat.turnTail'].includes(name)) return setup();
+          if (['plugins.bundle.config', 'plugins.detail.section', 'conversation.input.dock', 'tool.call.toolview', 'conversation.chat.turnTail', 'main', 'sidebar.panellist'].includes(name)) return setup();
         },
         register(options, view) {
           const key = options.id ?? options.key;
+          if (key === 'cheso-explore') exploreSlots.set(options.name, { options, view });
           views.set(key, view);
           return () => views.delete(key);
         },
@@ -36,6 +40,7 @@ function startClient({ fetch } = {}) {
   } } } });
   return {
     views,
+    exploreSlots,
     artifacts: definitions.get(artifactsKey),
     openDetail(subject) {
       disposeDetail?.();
@@ -44,6 +49,97 @@ function startClient({ fetch } = {}) {
     closeDetail() { disposeDetail?.(); },
   };
 }
+
+test('Explore registers a sidebar menu entry linked to the DSH main panel', () => {
+  const { exploreSlots } = startClient();
+  const item = exploreSlots.get('sidebar.panellist');
+  assert.equal(item.options.label(), 'exploreTitle');
+  assert.equal(item.options.id, exploreSlots.get('main').options.key);
+  assert.equal(item.view({ size: 16 }).props.style.width, 16);
+});
+
+test('Explore opens an editable DSH draft with the work title and published link', async () => {
+  const { messages } = JSON.parse(await readFile(new URL('../locale/zh.json', import.meta.url), 'utf8'));
+  const calls = [];
+  const { exploreSlots } = startClient({ workspace: { startSession: (...args) => calls.push(args) } });
+  const main = exploreSlots.get('main').view({
+    t: (key, params) => messages[key].replace(/\{(\w+)\}/g, (_match, name) => params[name]),
+  });
+  main.props.startRemix({ compilation_id: 'compilation_demo', name: '咖啡\n作品', type: 'file' }, 'https://cheso.ai');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], undefined);
+  assert.equal(calls[0][1].prompt, '请用 Cheso 参考探索作品「咖啡 作品」做同款。\nhttps://cheso.ai/explore/compilation_demo\n\n我的需求：');
+  assert.equal(calls[0][1].whenDraftExists, 'append');
+});
+
+test('the project remix card opens a DSH draft on its original Cheso site', () => {
+  const site = 'https://testcheso.ai';
+  const work = { compilation_id: 'compilation_project', name: 'Demo Project', type: 'project' };
+  const feed = { site, compilations: [work], page_info: { page_current: 1, page_size: 24, total: 1 } };
+  const state = ['', { keyword: '', tag: '', category: 'project', sort: 'latest' }, feed, undefined, false, false, 0, undefined, site];
+  const calls = [];
+  const { exploreSlots } = startClient({
+    workspace: { startSession: (...args) => calls.push(args) },
+    react: { useState: () => [state.shift(), () => {}], useEffect() {}, useRef: current => ({ current }) },
+    browserGlobals: { document: { documentElement: { lang: 'zh-CN' } } },
+  });
+  const panel = exploreSlots.get('main').view({ t: (key, params) => params?.url ?? key });
+  const section = panel.type(panel.props);
+  const grid = section.props.children[0].props.children.find(node => node?.type === 'ul');
+  const [card] = grid.props.children;
+  const action = card.type(card.props).props.children[1];
+  const button = action.type(action.props);
+  assert.equal(button.type, 'button');
+  button.props.onClick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].prompt, `${site}/explore/compilation_project`);
+});
+
+test('Explore requests the next page once when its scroll sentinel approaches', () => {
+  const site = 'https://cheso.ai';
+  const feed = { site, compilations: [], page_info: { page_current: 1, page_size: 24, total: 50 } };
+  const state = ['', { keyword: '报告', tag: '', category: 'video', sort: 'latest' }, feed, undefined, false, false, 0, undefined, site];
+  const effects = [];
+  const requests = [];
+  let observer;
+  const { exploreSlots } = startClient({
+    fetch: url => { requests.push(new URL(url, 'http://dsh.local')); return new Promise(() => {}); },
+    react: {
+      useState: () => [state.shift(), () => {}],
+      useEffect: effect => effects.push(effect),
+      useRef: current => ({ current }),
+    },
+    browserGlobals: {
+      AbortController, URLSearchParams, document: { documentElement: { lang: 'zh-CN' } },
+      IntersectionObserver: class {
+        constructor(callback, options) { observer = this; this.callback = callback; this.options = options; }
+        observe(target) { this.target = target; }
+        disconnect() { this.disconnected = true; }
+      },
+    },
+  });
+  const panel = exploreSlots.get('main').view({ t: key => key });
+  const section = panel.type(panel.props);
+  const content = section.props.children[0];
+  const sentinel = content.props.children.find(node => node?.props?.className === 'cheso-explore-next-page');
+  const root = {};
+  const target = {};
+  section.props.ref.current = root;
+  sentinel.props.ref.current = target;
+  const disconnect = effects.at(-1)();
+  assert.equal(observer.options.root, root);
+  assert.equal(observer.target, target);
+  observer.callback([{ isIntersecting: false }]);
+  assert.equal(requests.length, 0);
+  observer.callback([{ isIntersecting: true }]);
+  observer.callback([{ isIntersecting: true }]);
+  assert.equal(observer.disconnected, true);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].searchParams.get('page'), '2');
+  assert.equal(requests[0].searchParams.get('category'), 'video');
+  assert.equal(requests[0].searchParams.get('keyword'), '报告');
+  disconnect();
+});
 
 const resultContent = payload => [{ type: 'text', text: 'Task status\n[cheso-card]' + JSON.stringify(payload) }];
 const designComponent = { rowId: 'cheso', moduleName: 'dsh-cheso-design', enabled: true };
